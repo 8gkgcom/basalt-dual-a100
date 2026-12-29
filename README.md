@@ -2,6 +2,8 @@
 
 在 Linux 上用两张 A100 80 GB PCIe 运行 **DeepSeek V4.1 Flash 1214 · STQ 3.250 bpw**。这里提供固定版本的 SM80 源码补丁、编译和启动脚本、可选的 NVMe 缓存工具，以及 P2P 测试程序。
 
+> **下载约 402 GB 的模型前，请先核对[测试机硬件与复现条件](#测试机硬件与复现条件)。** 本次测试使用 128 GiB 四通道内存、两张各自运行在 PCIe 4.0 ×16 的 A100 80GB，双向 P2P 读写通过。仅凭两张显卡的型号无法判断能否复现。
+
 参考环境下，8 次编程回答的总解码吞吐为 **65.65 t/s**，包括思考和正文。单题最高 72.51 t/s，尚未稳定达到 70 t/s。[实测数据、测试方法和适用范围](BENCHMARKS.md)
 
 | 项目 | 默认配置 |
@@ -14,9 +16,44 @@
 | 投影 | 默认启用。使用 `PROJECTION=0` 可关闭 |
 | 服务 | 只绑定 127.0.0.1，默认端口 8080，模型 ID 为 `deepseek-1214-stq` |
 
+## 测试机硬件与复现条件
+
+下表记录实际测试环境。尚未测出最低内存或最低 PCIe 带宽。
+
+| 项目 | 测试机配置 |
+| --- | --- |
+| CPU 与主板 | AMD Ryzen Threadripper 3970X，32 核 64 线程，SMT 开启，ASRock TRX40 Taichi |
+| 主存 | 8 × 16 GiB DDR4，四通道，每通道 2 条，实际 2400 MT/s。Linux 可见约 125.7 GiB，未启用 swap |
+| 显卡 | 2 × NVIDIA A100 80GB PCIe，每卡 81,920 MiB，ECC 开启，MIG 关闭，每卡功耗上限 300 W |
+| PCIe 与 NUMA | 两卡同时为 Gen4 ×16（16 GT/s），同属 NUMA 0，整机 1 个 NUMA 节点。卡间拓扑为 `NODE`，经同一节点内的 PCIe 主桥互连，未使用 NVLink |
+| P2P | 两个方向的读、写均为 `OK`。32 MiB 传输单向约 25 GB/s，双向并发合计约 49.9 GB/s |
+| 存储 | SATA 机械盘保留完整模型包。两块 PCIe 3.0 ×4 NVMe 使用 ext4，A 盘放 Engram 和部分权重，B 盘放其余缓存，实际空间见第 4 节 |
+| 软件 | Ubuntu 22.04，Linux 6.8.0-138-generic，NVIDIA 驱动 610.57.04，CUDA 13.0.88，GCC 13.4，CMake 3.31.6，Python 3.12 |
+
+**先看可用内存。** 测试机加载前引擎报告约 118 GiB 可用，加载后有 83.6 GiB 权重放在主存，运行中的引擎进程常驻内存约 99.4 GiB。96 GiB 或更少的主存放不下这次观测到的进程驻留量。建议用 128 GiB 或更多，启动前尽量接近上述可用量。容器或虚拟机还要核对实际内存限额。两卡显存、主存和 SSD 容量需要分别核对。
+
+**再查两卡的实际链路。** 两张卡装好后，在 GPU 有负载时查看当前代际和宽度。空闲时链路可能降速。若只有 ×8、跨 NUMA 节点，或任一方向的 P2P 读写未显示 `OK`，请先按第 5 节验证链路。内存通道数、频率和磁盘缓存布局也会影响性能。
+
+在 Linux 上运行以下只读命令。查看空闲显存和主存时，请先确认没有其他大模型占用资源。
+
+```bash
+LC_ALL=C lscpu | grep -E 'Model name|Thread\(s\)|Core\(s\)|Socket\(s\)|NUMA node\(s\)'
+awk '/^(MemTotal|MemAvailable|SwapTotal):/{printf "%-16s %7.1f GiB\n",$1,$2/1048576}' /proc/meminfo
+nvidia-smi --query-gpu=index,name,memory.total,memory.free,pcie.link.gen.current,pcie.link.width.current --format=csv
+nvidia-smi topo -m
+nvidia-smi topo -p2p r
+nvidia-smi topo -p2p w
+```
+
+有管理员权限时，还可检查固件报告的每条内存容量、通道位置与配置速率。通道名称由主板固件提供。
+
+```bash
+LC_ALL=C sudo dmidecode -t 17 | grep -E '^[[:space:]]+(Size|Bank Locator|Configured Memory Speed):' | sort | uniq -c
+```
+
 ## 1. 准备环境
 
-实测硬件为两张 A100 80 GB PCIe 和约 128 GiB 系统内存。系统需要支持 SM80 的 NVIDIA 驱动、CUDA 开发工具链、C++ 编译器、CMake、Ninja、Git、curl、GNU tar、flock、Python 3.12 和 uv。参考编译使用 CUDA 13.0、GCC 13、CMake 3.31 和 Python 3.12。通过 `nvidia-smi` 和 `nvcc --version` 分别检查驱动和编译器。
+系统需要支持 SM80 的 NVIDIA 驱动、CUDA 开发工具链、C++ 编译器、CMake、Ninja、Git、curl、GNU tar、flock、Python 3.12 和 uv。通过 `nvidia-smi` 和 `nvcc --version` 分别检查驱动和编译器。
 
 模型约 402 GB。首跑可以只保留完整模型包，之后再选择是否将 Engram 和其余权重缓存放到 SSD。仓库只包含代码和文档，模型、投影参数须自行取得并遵守各自的许可条件。
 
@@ -62,6 +99,13 @@ echo "e87d7e146be0a6ef1d380fdc4f2e86f3f0599d5d4113c7ae8de460234b549346  $EDIT_FI
 ```bash
 bash run.sh check
 bash run.sh plan
+```
+
+**读完规划结果再启动。** 命令正常退出时也要查看 JSON 中的 `memory.verdict`。若为 `no`，先看 `memory.why`，检查其他进程和两张卡的剩余显存。若 `memory` 为空，检查 `memory_reason` 和 `error`。若为 `ram`，说明部分专家在启动时或上下文增长后需要放到主存，这在本配置下是预期情况。还要看 `memory.host.total` 和 `memory.host.available`（单位为字节），给系统及运行开销留余量。`fits` 表示规划中所有专家可留在显卡上。规划结果无法替代长上下文生成测试。
+
+确认资源足够后，在同一终端启动服务。
+
+```bash
 bash run.sh serve
 ```
 
