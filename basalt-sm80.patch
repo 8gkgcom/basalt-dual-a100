@@ -1,0 +1,2973 @@
+diff --git a/cmake/model_libs.cmake b/cmake/model_libs.cmake
+--- a/cmake/model_libs.cmake
++++ b/cmake/model_libs.cmake
+@@ -429,7 +429,7 @@
+   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
+   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
+   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
+-  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_cand_kernels.cu src/models/deepseek41/dspark_moe_kernels.cu
++  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_cand_kernels.cu src/models/deepseek41/dspark_moe_kernels.cu src/models/deepseek41/dspark_moe.cu src/models/deepseek41/dspark_markov.cu
+   src/models/deepseek41/dfly_meta.cpp src/models/deepseek41/dfly.cpp src/models/deepseek41/dfly_kernels.cu
+   src/models/deepseek41/proj_edit.cpp src/models/deepseek41/proj_edit.cu
+   src/models/deepseek41/weight_override.cpp)
+diff --git a/cmake/target_arch.cmake b/cmake/target_arch.cmake
+--- a/cmake/target_arch.cmake
++++ b/cmake/target_arch.cmake
+@@ -24,8 +24,8 @@
+ set(BASALT_CUDA_CC "")
+ foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
+-  if(NOT _base MATCHES "^(86|90|100|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 8.6, 9.0, 10.0, 12.0, or 12.1 (peer-arch kernels are compiled separately)")
++  if(NOT _base MATCHES "^(80|86|90|100|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
++    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 8.0, 8.6, 9.0, 10.0, 12.0, or 12.1 (peer-arch kernels are compiled separately)")
+   endif()
+   set(BASALT_CUDA_CC ${_base})
+ endforeach()
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -168,8 +168,8 @@
+     const int32_t* tokens = nullptr;
+     int n_tokens = 0;
+     int64_t pos = 0;
+-    /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
+-    /// may leave rows further back short of its last layers.
++    /// Positions between these tokens and the read's stop, -1 unknown. A model may leave rows further back short of its last
++    /// layers, which limits where the state can be saved and where the read can go on (ModelSession::can_resume).
+     int64_t rows_after = -1;
+     std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
+     std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
+@@ -194,6 +194,9 @@
+     virtual ~ModelSession() = default;
+     virtual Result decode_window(const DecodeRequest& r) = 0;
+     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
++    /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
++    /// given up before its own stop may have left some short (PrefillRequest::rows_after).
++    virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
+     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
+     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
+     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
+diff --git a/include/basalt/models/deepseek41/attn.hpp b/include/basalt/models/deepseek41/attn.hpp
+--- a/include/basalt/models/deepseek41/attn.hpp
++++ b/include/basalt/models/deepseek41/attn.hpp
+@@ -110,7 +110,8 @@
+     float scale = 0.044194174f;                        ///< 512^-0.5
+     const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
+     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
+-    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
++    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if xq_out set)
++    void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
+ };
+ 
+ /// Floats of workspace sparse_mqa needs.
+@@ -143,7 +144,8 @@
+     const float* sinks = nullptr;                      ///< [64]
+     const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
+     RopeTable rope;
+-    float* out = nullptr;                              ///< [n_rows][64][512]
++    float* out = nullptr;                              ///< [n_rows][64][512] (may be null if xq_out set)
++    void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
+     MqaBatchSeg seg[kAttnMaxRows];
+     uint8_t row_seg[kAttnMaxRows] = {};
+     uint8_t row_local[kAttnMaxRows] = {};
+@@ -197,5 +199,8 @@
+ /// `oa_scratch`: attn_out_scratch_floats.
+ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+               float* out, void* stream);
++/// Same as attn_out when `attn_q8` already holds the Q8_1 rows of `attn` (may alias `xq_scratch`).
++void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
++                 float* out, void* stream);
+ 
+ }  // namespace basalt::models::deepseek41
+diff --git a/include/basalt/platform/local_weight_cache.hpp b/include/basalt/platform/local_weight_cache.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/platform/local_weight_cache.hpp
+@@ -0,0 +1,82 @@
++// Optional read-only two-way stripe map for a local verified pack.
++// The original descriptor remains the authoritative fallback for any uncached range or I/O error.
++#pragma once
++#include "basalt/log.hpp"
++#include "basalt/platform/file.hpp"
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <fstream>
++#include <memory>
++#include <string>
++#if defined(__linux__)
++#include <sys/stat.h>
++#endif
++
++namespace basalt::platform {
++class LocalWeightCache {
++    int fd_[2] = {-1, -1};
++    uint64_t stripe_ = 0, gap_begin_ = 0, gap_end_ = 0, size_ = 0;
++    std::atomic<uint64_t> served_[2]{{0}, {0}};
++    std::atomic<uint64_t> fallback_{0};
++    bool active_ = false;
++public:
++    static std::shared_ptr<LocalWeightCache> attach(int source, const std::string& path = install_root() + "/bin/weight-cache.conf") {
++#if defined(__linux__)
++        std::ifstream in(path);
++        auto c = std::make_shared<LocalWeightCache>();
++        std::string version;
++        if (!(in >> version >> c->stripe_ >> c->gap_begin_ >> c->gap_end_) ||
++            version != "stripes-v1" || !c->stripe_ || c->stripe_ % 4096 ||
++            c->gap_begin_ > c->gap_end_) return {};
++        for (int i = -1; i < 2; ++i) {
++            std::string name;
++            uint64_t size, mtime, device, inode;
++            if (!(in >> name >> size >> mtime >> device >> inode)) return {};
++            int fd = source;
++            if (i < 0) c->size_ = size;
++            else fd = c->fd_[i] = open_unbuffered(name);
++            struct stat st{};
++            if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
++                uint64_t(st.st_size) != size || st.st_dev != device || st.st_ino != inode ||
++                uint64_t(st.st_mtim.tv_sec) * 1000000000ULL + st.st_mtim.tv_nsec != mtime) return {};
++        }
++        if (c->gap_end_ > c->size_) return {};
++        c->active_ = true;
++        basalt::log::info("basalt loader", "NVMe stripe cache attached, %llu MiB stripes",
++                          (unsigned long long) (c->stripe_ >> 20));
++        return c;
++#else
++        (void)source;
++        (void)path;
++        return {};
++#endif
++    }
++    bool read(uint8_t* dst, uint64_t pos, uint64_t n) {
++        const uint64_t requested = n;
++        if (pos <= size_ && n <= size_ - pos && (pos >= gap_end_ || pos + n <= gap_begin_)) {
++            while (n) {
++                const uint64_t block = pos / stripe_, inside = pos % stripe_;
++                const uint64_t take = std::min(n, stripe_ - inside);
++                const uint64_t off = block / 2 * stripe_ + inside;
++                const unsigned drive = unsigned(block % 2);
++                if (!pread_all(fd_[drive], dst, take, off)) break;
++                served_[drive].fetch_add(take, std::memory_order_relaxed);
++                dst += take;
++                pos += take;
++                n -= take;
++            }
++            if (!n) return true;
++        }
++        fallback_.fetch_add(requested, std::memory_order_relaxed);
++        return false;
++    }
++    ~LocalWeightCache() {
++        for (int fd : fd_) if (fd >= 0) close_fd(fd);
++        if (active_) basalt::log::info("basalt loader",
++            "NVMe stripe bytes: nvme1=%llu nvme2=%llu fallback=%llu",
++            (unsigned long long) served_[0].load(), (unsigned long long) served_[1].load(),
++            (unsigned long long) fallback_.load());
++    }
++};
++} // namespace basalt::platform
+diff --git a/include/basalt/prefill/sm80_e4m3.cuh b/include/basalt/prefill/sm80_e4m3.cuh
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/prefill/sm80_e4m3.cuh
+@@ -0,0 +1,27 @@
++// Exact packed E4M3 conversion shared by the SM80 prompt-only kernels.
++#pragma once
++
++#include "basalt/kernels/narrow_lut.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++namespace basalt::prefill {
++
++// The binary16 exponent bias is eight greater than E4M3's. Place two
++// E4M3 magnitudes in binary16 lanes and multiply by 256 exactly (no FTZ).
++// Both reserved E4M3 codes use the canonical half NaN of the existing LUT.
++__device__ __forceinline__ unsigned sm80_pair(unsigned codes) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
++    const unsigned wide = __byte_perm(codes, 0u, 0x4140);
++    const unsigned mag = wide & 0x007f007fu;
++    const unsigned bits = (mag << 7) | ((wide & 0x00800080u) << 8);
++    const __half2 pair = __hmul2(*reinterpret_cast<const __half2*>(&bits), __float2half2_rn(256.f));
++    const unsigned bad = __vcmpeq2(mag, 0x007f007fu);
++    return (*reinterpret_cast<const unsigned*>(&pair) & ~bad) | (bad & 0x7fff7fffu);
++#else
++    return basalt::kernels::detail::e4m3x2_to_f16x2_lut(codes);
++#endif
++}
++
++}  // namespace basalt::prefill
+diff --git a/serve/models/deepseek41_encoding.py b/serve/models/deepseek41_encoding.py
+--- a/serve/models/deepseek41_encoding.py
++++ b/serve/models/deepseek41_encoding.py
+@@ -374,10 +374,15 @@
+     messages: List[Dict[str, Any]],
+ ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+     """Normalize image blocks and return their records in prompt order."""
+-    processed: List[Dict[str, Any]] = []
++    return _process_owned_images([copy.deepcopy(msg) for msg in messages])
++
++
++def _process_owned_images(
++    messages: List[Dict[str, Any]],
++) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
++    """Normalize private message copies in place, leaving caller-owned blocks untouched."""
+     images: List[Dict[str, Any]] = []
+     for msg in messages:
+-        msg = copy.deepcopy(msg)
+         _validate_no_image_sp_tokens(msg)
+ 
+         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
+@@ -395,8 +400,7 @@
+                 ]
+                 msg["content"] = "\n\n".join(texts)
+ 
+-        processed.append(msg)
+-    return processed, images
++    return messages, images
+ 
+ 
+ def _read_until_stop(index: int, text: str, stop: List[str]) -> Tuple[int, str, Optional[str]]:
+@@ -590,6 +594,8 @@
+     thinking_mode: str,
+     drop_thinking: bool = True,
+     reasoning_effort: Union[str, int, None] = None,
++    *,
++    last_user_idx: Optional[int] = None,
+ ) -> str:
+     """
+     Render a single message at the given index into its V4.1 encoded string form.
+@@ -600,7 +606,8 @@
+         raise ValueError(f"Invalid thinking_mode `{thinking_mode}`")
+ 
+     msg = messages[index]
+-    last_user_idx = find_last_user_index(messages)
++    if last_user_idx is None:
++        last_user_idx = find_last_user_index(messages)
+ 
+     role = msg.get("role")
+     content = msg.get("content")
+@@ -796,10 +803,13 @@
+         full_messages = _drop_thinking_messages(full_messages)
+         num_to_render = len(full_messages) - len(_drop_thinking_messages(context))
+         context_len = len(full_messages) - num_to_render
++        # Tool results do not start a turn. Scan past them once after filtering,
++        # rather than walking the same suffix for every rendered message.
++        last_user_idx = find_last_user_index(full_messages)
+     else:
+         num_to_render = len(messages)
+         context_len = len(context)
+-
++        last_user_idx = -1  # No reasoning is being dropped.
+     for idx in range(num_to_render):
+         prompt += render_message(
+             idx + context_len,
+@@ -807,6 +817,7 @@
+             thinking_mode=thinking_mode,
+             drop_thinking=effective_drop_thinking,
+             reasoning_effort=reasoning_effort,
++            last_user_idx=last_user_idx,
+         )
+ 
+     return prompt
+@@ -834,8 +845,9 @@
+     context = merge_tool_messages(context or [])
+     messages = merge_tool_messages(messages)
+     messages = sort_tool_results_by_call_order(context + messages)[len(context):]
+-    processed_context, _ = process_image_messages(context) if context else ([], [])
+-    processed_messages, images = process_image_messages(messages)
++    # merge_tool_messages already deep-copied each message, including nested media.
++    processed_context, _ = _process_owned_images(context)
++    processed_messages, images = _process_owned_images(messages)
+     prompt = _encode_messages_text(
+         processed_messages,
+         thinking_mode=thinking_mode,
+diff --git a/serve/tests/test_deepseek41_encoding.py b/serve/tests/test_deepseek41_encoding.py
+new file mode 100644
+--- /dev/null
++++ b/serve/tests/test_deepseek41_encoding.py
+@@ -0,0 +1,49 @@
++"""DeepSeek prompt rendering across tool continuations and context boundaries."""
++import copy
++import unittest
++from unittest.mock import patch
++
++from serve.models import deepseek41_encoding as enc
++
++
++class ToolHistory(unittest.TestCase):
++    def test_turn_boundary_is_not_rescanned_for_each_result(self):
++        history = [{"role": "user", "content": "start"}]
++        for i in range(32):
++            history.extend([{"role": "assistant", "content": str(i), "reasoning_content": "plan"},
++                            {"role": "tool", "content": "result"}])
++        for mode, drop in [("thinking", True), ("thinking", False), ("chat", True)]:
++            with self.subTest(mode=mode, drop=drop):
++                with patch.object(enc, "find_last_user_index", wraps=enc.find_last_user_index) as find:
++                    prompt = enc.encode_messages(history, mode, drop_thinking=drop)
++                if mode == "thinking" and drop:
++                    self.assertLessEqual(find.call_count, 3)  # history, context and filtered history
++                else:
++                    find.assert_not_called()
++                self.assertEqual(prompt.count("plan"), 32 if mode == "thinking" else 0)
++                self.assertEqual(prompt.count("result</tool_result>"), 32)
++
++    def test_render_uses_filtered_context_and_mid_system_boundary(self):
++        context = [{"role": "user", "content": "first"}]
++        messages = [{"role": "assistant", "content": "old", "reasoning_content": "omit"},
++                    {"role": "system", "content": "next"},
++                    {"role": "assistant", "content": "new", "reasoning_content": "retain"},
++                    {"role": "tool", "content": "result"}]
++        full = enc.merge_tool_messages(context + messages)
++        expected = "".join(enc.render_message(i, full, "thinking") for i in range(1, len(full)))
++        self.assertIn("retain", expected)
++        self.assertNotIn("omit", expected)
++        self.assertEqual(enc.encode_messages(messages, "thinking", context=context), expected)
++
++    def test_repeated_encoding_keeps_caller_blocks_and_media_independent(self):
++        image = {"type": "image", "source": {"type": "base64", "data": "abc"}}
++        messages = [{"role": "user", "content": [{"type": "text", "text": "start"}]},
++                    {"role": "tool", "content": [image]}]
++        original = copy.deepcopy(messages)
++        prompt, media = enc.encode_messages(messages, "chat", return_multi_modal_data=True)
++        media["images"][0]["source"]["data"] = "changed"
++        self.assertEqual(messages, original)
++        self.assertEqual(enc.encode_messages(messages, "chat"), prompt)
++        _, images = enc.process_image_messages([messages[1]])
++        images[0]["source"]["data"] = "changed"
++        self.assertEqual(messages, original)
+diff --git a/src/core/expert_tier_fetch.cpp b/src/core/expert_tier_fetch.cpp
+--- a/src/core/expert_tier_fetch.cpp
++++ b/src/core/expert_tier_fetch.cpp
+@@ -1,3 +1,17 @@
++#include <cstdlib>
++#include <cstdio>
++#include <algorithm>
++namespace {
++int cpu_minimum_512(){
++    static const int n=[] {
++        const char *v=std::getenv("BASALT_DS41_CPU_MIN");
++        if(!v) return 0;
++        const int n=std::atoi(v);
++        return (n==2 || n==3 || n==4 || n==128) ? n : 0;
++    }();
++    return n;
++}
++}
+ // src/core/expert_tier_fetch.cpp - non-evicting PCIe fetch scratch, batched H2D fetches, and background promotions.
+ #include "basalt/core/expert_tier.hpp"
+ 
+@@ -49,6 +63,13 @@
+         left = np;
+     const uint32_t probe_mask = core::policy::bus_probe_mask(obs, share);
+     if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0) left = np - 1;
++    // Opt-in DS41 split decode only. For a few uncached experts, let the CPU
++    // compute them during local GPU work. Never require more PCIe traffic than
++    // the measured/adaptive budget, and do not affect file or peer routes.
++    const int floor512 = cpu_minimum_512();
++    if (floor512 && !pc && !nf && use_scratch && has_per_expert(layer)) {
++        left = std::min(left, std::max(0, np - floor512));
++    }
+     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
+     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
+     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+diff --git a/src/core/loader.cpp b/src/core/loader.cpp
+--- a/src/core/loader.cpp
++++ b/src/core/loader.cpp
+@@ -5,6 +5,7 @@
+ #include "basalt/kernels/f16_bits.hpp"
+ #include "basalt/log.hpp"
+ #include "basalt/platform/file.hpp"
++#include "basalt/platform/local_weight_cache.hpp"
+ #include "basalt/platform/memory.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -270,6 +271,7 @@
+     int direct = -1;     // reads around the file cache
+     int buffered = -1;   // ordinary reads: the fallback
+     bool owns_buffered = true;
++    std::shared_ptr<platform::LocalWeightCache> cache;
+ };
+ 
+ // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
+@@ -441,6 +443,7 @@
+                 err = "cannot open " + (file.fd >= 0 ? key : file.path);
+                 return false;
+             }
++            f.cache = platform::LocalWeightCache::attach(f.buffered >= 0 ? f.buffered : f.direct);
+             it = files.emplace(key, f).first;
+         }
+         if (it->second.direct < 0) all_direct = false;
+@@ -479,6 +482,7 @@
+ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
+     if (f.direct >= 0) {
+         const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
++        if (f.cache && f.cache->read(buf, a0, a1 - a0)) return buf + (pos - a0);
+         uint64_t got = 0;
+         while (got < need) {
+             const int64_t r = platform::pread(f.direct, buf + got, (size_t) (a1 - a0 - got), a0 + got);
+@@ -497,6 +501,7 @@
+ 
+ // `n` bytes at `pos` straight into `dst`: all three aligned
+ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
++    if (f.cache && f.cache->read(dst, pos, n)) return true;
+     uint64_t done = 0;
+     if (f.direct >= 0) {
+         while (done < n) {
+diff --git a/src/kernels/cuda/expert_tile.cuh b/src/kernels/cuda/expert_tile.cuh
+--- a/src/kernels/cuda/expert_tile.cuh
++++ b/src/kernels/cuda/expert_tile.cuh
+@@ -379,7 +379,7 @@
+ template<int TY, int K, class C, bool PDL = true>
+ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+                                                            uint16_t* __restrict__ H) {
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     extern __shared__ __align__(128) uint8_t smem[];
+     const int nblk = 2 * (int) L.n_ff / C::ROWS;
+     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+@@ -504,7 +504,7 @@
+ template<int TY, int K, class C, class F, bool PDL = true>
+ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+                                                         float* __restrict__ out, F f, bool fin) {
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+     extern __shared__ __align__(128) uint8_t smem[];
+     const int nblk = (int) L.n_embd / C::ROWS;
+     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+diff --git a/src/models/deepseek41/dspark_internal.hpp b/src/models/deepseek41/dspark_internal.hpp
+--- a/src/models/deepseek41/dspark_internal.hpp
++++ b/src/models/deepseek41/dspark_internal.hpp
+@@ -107,6 +107,8 @@
+           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
+           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
+           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
++    float *conf_hp = nullptr;
++    void *moe_gws = nullptr, *markov_ws = nullptr;
+     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_group_ws = nullptr,
+          *am_ws = nullptr, *am_ws_batch = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
+     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
+diff --git a/src/models/deepseek41/dspark_kernels.hpp b/src/models/deepseek41/dspark_kernels.hpp
+--- a/src/models/deepseek41/dspark_kernels.hpp
++++ b/src/models/deepseek41/dspark_kernels.hpp
+@@ -13,6 +13,32 @@
+ 
+ /// Bytes of one expert matrix row of `n_in` elements (n_in a multiple of 128).
+ inline size_t mxfp4_row_bytes(int n_in) { return (size_t) (n_in / kMxfp4BlockElems) * kMxfp4BlockBytes; }
++
++// v0.12 single-stream draft grouping and fused Markov head.
++size_t dspark_moe_group_workspace_bytes();
++void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
++                      void* workspace, void* stream);
++void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1,
++                                const void* group_ws, int max_pairs, float clamp, void* h_q8_1, void* stream);
++void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const void* group_ws,
++                             int max_pairs, bool has_live, float* d, void* stream);
++size_t dspark_markov_workspace_bytes();
++void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int n_steps, int n_hidden, int n_slots,
++                   int conf_stride, float* conf_hp, void* stream);
++void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
++                               const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
++                               float* conf_out, void* workspace, void* stream);
++void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
++                                     const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch,
++                                     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
++                                     int conf_stride, float* dconf_batch, void* workspace, void* stream);
++void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
++                             const float* conf_hp_row, const int32_t* tok_in, int n_vocab, float* col, float* conf_out,
++                             void* stream);
++void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
++                                   const float* conf_w_tail, const float* conf_hp, const int32_t* dtok_batch,
++                                   int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
++                                   int conf_stride, float* col_batch, float* dconf_batch, void* stream);
+ 
+ /// Workspace bytes for GPU-side expert grouping (`dspark_moe_group` + grouped `dspark_moe_gate_up` / `dspark_moe_down`).
+ size_t dspark_moe_group_workspace_bytes(int max_tokens, int k, int max_experts = 128);
+diff --git a/src/models/deepseek41/dspark_load.cpp b/src/models/deepseek41/dspark_load.cpp
+--- a/src/models/deepseek41/dspark_load.cpp
++++ b/src/models/deepseek41/dspark_load.cpp
+@@ -327,6 +327,8 @@
+          alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
+          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
+          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
++         alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
++         alloc(&markov_ws, dspark_markov_workspace_bytes()) && buf(conf_hp, (size_t) cap_rows * kMarkovR) &&
+          alloc(&moe_group_ws, dspark_moe_group_workspace_bytes(cap_rows, kUsed, kExperts)) &&
+          alloc(&am_ws, argmax_workspace_bytes()) &&
+          alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
+diff --git a/src/models/deepseek41/dspark_markov.cu b/src/models/deepseek41/dspark_markov.cu
+new file mode 100644
+--- /dev/null
++++ b/src/models/deepseek41/dspark_markov.cu
+@@ -0,0 +1,677 @@
++// src/models/deepseek41/dspark_markov.cu - fused Markov gather, confidence, bias and argmax kernels for the
++// DSpark drafter (see dspark_kernels.hpp).
++#include <stdexcept>
++#include <string>
++#include "models/deepseek41/dspark_kernels.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstdint>
++
++namespace basalt::models::deepseek41 {
++namespace {
++
++constexpr int kMarkovRank = 256;
++constexpr int kMaxMarkovBlocks = 512;
++
++struct FusedMarkovWs {
++    float val[kDsparkMaxBatchSlots][kMaxMarkovBlocks];
++    int32_t idx[kDsparkMaxBatchSlots][kMaxMarkovBlocks];
++    unsigned done;
++};
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
++    return v;
++}
++
++__device__ __forceinline__ float block_sum(float v, float* scratch) {
++    v = warp_sum(v);
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
++    __syncthreads();
++    if (lane == 0) scratch[warp] = v;
++    __syncthreads();
++    float t = 0.f;
++    for (int i = 0; i < nw; ++i) t += scratch[i];
++    return t;
++}
++
++__device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
++
++__device__ __forceinline__ bool argmax_better(float v, int i, float bv, int bi) {
++    return v > bv || (v == bv && i < bi);
++}
++
++__device__ __forceinline__ void load_w1_lane(const uint16_t* __restrict__ w1, int32_t tok, int lane, float (&pr)[8]) {
++    const uint4 w1q = __ldg(reinterpret_cast<const uint4*>(w1 + (size_t) tok * kMarkovRank + lane * 8));
++    const uint32_t w1w[4] = {w1q.x, w1q.y, w1q.z, w1q.w};
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        pr[2 * j] = __uint_as_float(w1w[j] << 16);
++        pr[2 * j + 1] = __uint_as_float(w1w[j] & 0xffff0000u);
++    }
++}
++
++__device__ __forceinline__ float dot_bf16_u4(const uint4& q, const float (&pr)[8]) {
++    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
++    float s = 0.f;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        s += __uint_as_float(words[j] << 16) * pr[2 * j];
++        s += __uint_as_float(words[j] & 0xffff0000u) * pr[2 * j + 1];
++    }
++    return warp_sum(s);
++}
++
++__device__ __forceinline__ void unpack_bf16_u4(const uint4& q, float (&wv)[8]) {
++    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        wv[2 * j] = __uint_as_float(words[j] << 16);
++        wv[2 * j + 1] = __uint_as_float(words[j] & 0xffff0000u);
++    }
++}
++
++__device__ __forceinline__ void finalize_batch_argmax(const float (&sv)[kDsparkMaxBatchSlots][8],
++                                                      const int32_t (&si)[kDsparkMaxBatchSlots][8], int n_slots,
++                                                      int warp, int lane, int32_t* __restrict__ dtok_batch,
++                                                      int tok_stride, int step_i, FusedMarkovWs* __restrict__ ws,
++                                                      bool& last) {
++    if (warp < n_slots) {
++        const int s = warp;
++        float bvs = lane < 8 ? sv[s][lane] : -INFINITY;
++        int bis = lane < 8 ? si[s][lane] : 0x7fffffff;
++#pragma unroll
++        for (int o = 4; o; o >>= 1) {
++            const float ov = __shfl_down_sync(0xffffffffu, bvs, o);
++            const int oi = __shfl_down_sync(0xffffffffu, bis, o);
++            if (argmax_better(ov, oi, bvs, bis)) bvs = ov, bis = oi;
++        }
++        if (lane == 0) {
++            ws->val[s][blockIdx.x] = bvs;
++            ws->idx[s][blockIdx.x] = bis;
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        __threadfence();
++        last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
++    }
++    __syncthreads();
++    if (!last || warp >= n_slots) return;
++    __threadfence();
++    const int s = warp;
++    float bvs = -INFINITY;
++    int bis = 0x7fffffff;
++    for (int b = lane; b < (int) gridDim.x; b += 32) {
++        const float v_b = *(volatile float*) &ws->val[s][b];
++        const int i_b = *(volatile int32_t*) &ws->idx[s][b];
++        if (argmax_better(v_b, i_b, bvs, bis)) bvs = v_b, bis = i_b;
++    }
++#pragma unroll
++    for (int o = 16; o; o >>= 1) {
++        const float ov = __shfl_down_sync(0xffffffffu, bvs, o);
++        const int oi = __shfl_down_sync(0xffffffffu, bis, o);
++        if (argmax_better(ov, oi, bvs, bis)) bvs = ov, bis = oi;
++    }
++    if (lane == 0) dtok_batch[(size_t) s * tok_stride + step_i + 1] = bis == 0x7fffffff ? 0 : bis;
++}
++
++void check_cuda(const char* what) {
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) throw std::runtime_error(std::string(what)+": "+cudaGetErrorString(e));
++}
++
++// Precomputes per-lane partial sums of conf_w[0..n_hidden) . hcout[s, i] so the fused Markov kernel completes
++// confidence with the exact same floating-point accumulation order as k_conf / k_conf_batch.
++__global__ void __launch_bounds__(256) k_conf_h(const float* __restrict__ w, const float* __restrict__ hcout,
++                                                int h_rows_per_slot, int n_hidden, int conf_stride,
++                                                float* __restrict__ conf_hp) {
++    const int i = (int) blockIdx.x, s = (int) blockIdx.y;
++    const float* h = hcout + ((size_t) s * h_rows_per_slot + i) * n_hidden;
++    float acc = 0.f;
++    for (int j = (int) threadIdx.x; j < n_hidden; j += 256) acc += w[j] * h[j];
++    conf_hp[((size_t) s * conf_stride + i) * kMarkovRank + threadIdx.x] = acc;
++}
++
++__global__ void __launch_bounds__(256) k_markov_step_greedy(const uint16_t* __restrict__ w1,
++                                                            const uint16_t* __restrict__ w2,
++                                                            const float* __restrict__ logits,
++                                                            const float* __restrict__ conf_w_tail,
++                                                            const float* __restrict__ conf_hp_row,
++                                                            const int32_t* __restrict__ tok_in, int n_vocab,
++                                                            bool aligned4, int32_t* __restrict__ tok_out,
++                                                            float* __restrict__ conf_out,
++                                                            FusedMarkovWs* __restrict__ ws) {
++    constexpr int kUnroll = 4;
++    __shared__ float sv[8];
++    __shared__ int32_t si[8];
++    __shared__ float red[8];
++    __shared__ bool last;
++
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++    const int32_t prev_tok = *tok_in;
++
++    if (blockIdx.x == 0 && conf_out) {
++        const float pt = bf16f(w1[(size_t) prev_tok * kMarkovRank + threadIdx.x]);
++        float cs = conf_hp_row[threadIdx.x] + conf_w_tail[threadIdx.x] * pt;
++        cs = block_sum(cs, red);
++        if (threadIdx.x == 0) *conf_out = 1.f / (1.f + expf(-cs));
++    }
++
++    float pr[8];
++    load_w1_lane(w1, prev_tok, lane, pr);
++
++    const int warp_id = (int) blockIdx.x * 8 + warp;
++    const int total_warps = (int) gridDim.x * 8;
++    float bv = -INFINITY;
++    int bi = 0x7fffffff;
++
++    int v = warp_id * kUnroll;
++    const int step_v = total_warps * kUnroll;
++    const int limit_u = n_vocab - (kUnroll - 1);
++    for (; v < limit_u; v += step_v) {
++        uint4 qs[kUnroll];
++        float lv[kUnroll];
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u)
++            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
++        if (lane == 0) {
++            if (aligned4) {
++                const float4 f4 = __ldg(reinterpret_cast<const float4*>(logits + v));
++                lv[0] = f4.x;
++                lv[1] = f4.y;
++                lv[2] = f4.z;
++                lv[3] = f4.w;
++            } else {
++#pragma unroll
++                for (int u = 0; u < kUnroll; ++u) lv[u] = __ldg(logits + v + u);
++            }
++        }
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u) {
++            const float s = dot_bf16_u4(qs[u], pr);
++            if (lane == 0) {
++                const float val = lv[u] + s;
++                if (argmax_better(val, v + u, bv, bi)) bv = val, bi = v + u;
++            }
++        }
++    }
++    for (; v < n_vocab; ++v) {
++        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
++        const float s = dot_bf16_u4(q, pr);
++        if (lane == 0) {
++            const float val = __ldg(logits + v) + s;
++            if (argmax_better(val, v, bv, bi)) bv = val, bi = v;
++        }
++    }
++
++    if (lane == 0) {
++        sv[warp] = bv;
++        si[warp] = bi;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        bv = lane < 8 ? sv[lane] : -INFINITY;
++        bi = lane < 8 ? si[lane] : 0x7fffffff;
++#pragma unroll
++        for (int o = 4; o; o >>= 1) {
++            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
++            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
++            if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
++        }
++        if (lane == 0) {
++            ws->val[0][blockIdx.x] = bv;
++            ws->idx[0][blockIdx.x] = bi;
++            __threadfence();
++            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
++        }
++    }
++    __syncthreads();
++    if (!last || warp != 0) return;
++    __threadfence();
++    bv = -INFINITY;
++    bi = 0x7fffffff;
++    for (int b = lane; b < (int) gridDim.x; b += 32) {
++        const float v_b = *(volatile float*) &ws->val[0][b];
++        const int i_b = *(volatile int32_t*) &ws->idx[0][b];
++        if (argmax_better(v_b, i_b, bv, bi)) bv = v_b, bi = i_b;
++    }
++#pragma unroll
++    for (int o = 16; o; o >>= 1) {
++        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
++        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
++        if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
++    }
++    if (lane == 0) *tok_out = bi == 0x7fffffff ? 0 : bi;
++}
++
++// Register-accumulated batched fused Markov + conf + argmax for small slot counts (NSLOTS in 2..4).
++template <int NSLOTS>
++__global__ void __launch_bounds__(256) k_markov_step_greedy_batch_reg(
++    const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
++    const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, int32_t* __restrict__ dtok_batch,
++    int tok_stride, int step_i, int n_vocab, int slot_logit_rows, int conf_stride, float* __restrict__ dconf_batch,
++    FusedMarkovWs* __restrict__ ws) {
++    constexpr int kUnroll = 4;
++    __shared__ float sp[NSLOTS][kMarkovRank];
++    __shared__ float sv[kDsparkMaxBatchSlots][8];
++    __shared__ int32_t si[kDsparkMaxBatchSlots][8];
++    __shared__ float red[8];
++    __shared__ bool last;
++
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++#pragma unroll
++    for (int s = 0; s < NSLOTS; ++s) {
++        const int32_t tok = dtok_batch[(size_t) s * tok_stride + step_i];
++        sp[s][threadIdx.x] = bf16f(w1[(size_t) tok * kMarkovRank + threadIdx.x]);
++    }
++    __syncthreads();
++
++    if ((int) blockIdx.x < NSLOTS && dconf_batch) {
++        const int s = (int) blockIdx.x;
++        const float* chp = conf_hp + ((size_t) s * conf_stride + step_i) * kMarkovRank;
++        float cs = chp[threadIdx.x] + conf_w_tail[threadIdx.x] * sp[s][threadIdx.x];
++        cs = block_sum(cs, red);
++        if (threadIdx.x == 0) dconf_batch[(size_t) s * conf_stride + step_i] = 1.f / (1.f + expf(-cs));
++    }
++
++    float bv[NSLOTS];
++    int bi[NSLOTS];
++#pragma unroll
++    for (int s = 0; s < NSLOTS; ++s) {
++        bv[s] = -INFINITY;
++        bi[s] = 0x7fffffff;
++    }
++
++    const int warp_id = (int) blockIdx.x * 8 + warp;
++    const int total_warps = (int) gridDim.x * 8;
++    const size_t log_stride = (size_t) slot_logit_rows * n_vocab;
++
++    int v = warp_id * kUnroll;
++    const int step_v = total_warps * kUnroll;
++    const int limit_u = n_vocab - (kUnroll - 1);
++    for (; v < limit_u; v += step_v) {
++        uint4 qs[kUnroll];
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u)
++            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u) {
++            float wv[8];
++            unpack_bf16_u4(qs[u], wv);
++            const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
++#pragma unroll
++            for (int s = 0; s < NSLOTS; ++s) {
++                float acc = 0.f;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
++                    acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
++                }
++                acc = warp_sum(acc);
++                if (lane == 0) {
++                    const float val = __ldg(log_p) + acc;
++                    if (argmax_better(val, v + u, bv[s], bi[s])) bv[s] = val, bi[s] = v + u;
++                }
++                log_p += log_stride;
++            }
++        }
++    }
++    for (; v < n_vocab; ++v) {
++        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
++        float wv[8];
++        unpack_bf16_u4(q, wv);
++        const float* log_p = logits + ((size_t) step_i * n_vocab + v);
++#pragma unroll
++        for (int s = 0; s < NSLOTS; ++s) {
++            float acc = 0.f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
++                acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
++            }
++            acc = warp_sum(acc);
++            if (lane == 0) {
++                const float val = __ldg(log_p) + acc;
++                if (argmax_better(val, v, bv[s], bi[s])) bv[s] = val, bi[s] = v;
++            }
++            log_p += log_stride;
++        }
++    }
++
++    if (lane == 0) {
++#pragma unroll
++        for (int s = 0; s < NSLOTS; ++s) {
++            sv[s][warp] = bv[s];
++            si[s][warp] = bi[s];
++        }
++    }
++    __syncthreads();
++    finalize_batch_argmax(sv, si, NSLOTS, warp, lane, dtok_batch, tok_stride, step_i, ws, last);
++}
++
++// Lane-owned batched fused Markov + conf + argmax for n_slots in 5..8 (also handles 1..8): lane s holds (my_bv, my_bi)
++// for slot s, keeping register usage low and loading all slots' logits in parallel.
++__global__ void __launch_bounds__(256) k_markov_step_greedy_batch_lane(
++    const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
++    const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, int32_t* __restrict__ dtok_batch,
++    int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows, int conf_stride, bool aligned4,
++    float* __restrict__ dconf_batch, FusedMarkovWs* __restrict__ ws) {
++    constexpr int kUnroll = 4;
++    __shared__ float sp[kDsparkMaxBatchSlots][kMarkovRank];
++    __shared__ float sv[kDsparkMaxBatchSlots][8];
++    __shared__ int32_t si[kDsparkMaxBatchSlots][8];
++    __shared__ float red[8];
++    __shared__ bool last;
++
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++    for (int s = 0; s < n_slots; ++s) {
++        const int32_t tok = dtok_batch[(size_t) s * tok_stride + step_i];
++        sp[s][threadIdx.x] = bf16f(w1[(size_t) tok * kMarkovRank + threadIdx.x]);
++    }
++    __syncthreads();
++
++    if ((int) blockIdx.x < n_slots && dconf_batch) {
++        const int s = (int) blockIdx.x;
++        const float* chp = conf_hp + ((size_t) s * conf_stride + step_i) * kMarkovRank;
++        float cs = chp[threadIdx.x] + conf_w_tail[threadIdx.x] * sp[s][threadIdx.x];
++        cs = block_sum(cs, red);
++        if (threadIdx.x == 0) dconf_batch[(size_t) s * conf_stride + step_i] = 1.f / (1.f + expf(-cs));
++    }
++
++    float my_bv = -INFINITY;
++    int my_bi = 0x7fffffff;
++    const float* my_log_base =
++        lane < n_slots ? (logits + ((size_t) lane * slot_logit_rows + step_i) * n_vocab) : nullptr;
++
++    const int warp_id = (int) blockIdx.x * 8 + warp;
++    const int total_warps = (int) gridDim.x * 8;
++
++    int v = warp_id * kUnroll;
++    const int step_v = total_warps * kUnroll;
++    const int limit_u = n_vocab - (kUnroll - 1);
++    for (; v < limit_u; v += step_v) {
++        uint4 qs[kUnroll];
++        float lv[kUnroll];
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u)
++            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
++        if (my_log_base) {
++            if (aligned4) {
++                const float4 f4 = __ldg(reinterpret_cast<const float4*>(my_log_base + v));
++                lv[0] = f4.x;
++                lv[1] = f4.y;
++                lv[2] = f4.z;
++                lv[3] = f4.w;
++            } else {
++#pragma unroll
++                for (int u = 0; u < kUnroll; ++u) lv[u] = __ldg(my_log_base + v + u);
++            }
++        }
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u) {
++            float wv[8];
++            unpack_bf16_u4(qs[u], wv);
++            for (int s = 0; s < n_slots; ++s) {
++                float acc = 0.f;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
++                    acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
++                }
++                acc = warp_sum(acc);
++                if (lane == s) {
++                    const float val = lv[u] + acc;
++                    if (argmax_better(val, v + u, my_bv, my_bi)) my_bv = val, my_bi = v + u;
++                }
++            }
++        }
++    }
++    for (; v < n_vocab; ++v) {
++        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
++        const float lv0 = my_log_base ? __ldg(my_log_base + v) : 0.f;
++        float wv[8];
++        unpack_bf16_u4(q, wv);
++        for (int s = 0; s < n_slots; ++s) {
++            float acc = 0.f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
++                acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
++            }
++            acc = warp_sum(acc);
++            if (lane == s) {
++                const float val = lv0 + acc;
++                if (argmax_better(val, v, my_bv, my_bi)) my_bv = val, my_bi = v;
++            }
++        }
++    }
++
++    if (lane < n_slots) {
++        sv[lane][warp] = my_bv;
++        si[lane][warp] = my_bi;
++    }
++    __syncthreads();
++    finalize_batch_argmax(sv, si, n_slots, warp, lane, dtok_batch, tok_stride, step_i, ws, last);
++}
++
++// Fused gather + confidence + Markov bias writing `col` for stochastic sampling (solo).
++__global__ void __launch_bounds__(256) k_markov_bias_conf(const uint16_t* __restrict__ w1,
++                                                          const uint16_t* __restrict__ w2,
++                                                          const float* __restrict__ logits,
++                                                          const float* __restrict__ conf_w_tail,
++                                                          const float* __restrict__ conf_hp_row,
++                                                          const int32_t* __restrict__ tok_in, int n_vocab,
++                                                          bool aligned4, float* __restrict__ col,
++                                                          float* __restrict__ conf_out) {
++    constexpr int kUnroll = 4;
++    __shared__ float red[8];
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++    const int32_t prev_tok = *tok_in;
++
++    if (blockIdx.x == 0 && conf_out) {
++        const float pt = bf16f(w1[(size_t) prev_tok * kMarkovRank + threadIdx.x]);
++        float cs = conf_hp_row[threadIdx.x] + conf_w_tail[threadIdx.x] * pt;
++        cs = block_sum(cs, red);
++        if (threadIdx.x == 0) *conf_out = 1.f / (1.f + expf(-cs));
++    }
++
++    float pr[8];
++    load_w1_lane(w1, prev_tok, lane, pr);
++
++    const int warp_id = (int) blockIdx.x * 8 + warp;
++    const int total_warps = (int) gridDim.x * 8;
++    int v = warp_id * kUnroll;
++    const int step_v = total_warps * kUnroll;
++    const int limit_u = n_vocab - (kUnroll - 1);
++    for (; v < limit_u; v += step_v) {
++        uint4 qs[kUnroll];
++        float lv[kUnroll];
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u)
++            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
++        if (lane == 0) {
++            if (aligned4) {
++                const float4 f4 = __ldg(reinterpret_cast<const float4*>(logits + v));
++                lv[0] = f4.x;
++                lv[1] = f4.y;
++                lv[2] = f4.z;
++                lv[3] = f4.w;
++            } else {
++#pragma unroll
++                for (int u = 0; u < kUnroll; ++u) lv[u] = __ldg(logits + v + u);
++            }
++        }
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u) {
++            const float s = dot_bf16_u4(qs[u], pr);
++            if (lane == 0) col[v + u] = lv[u] + s;
++        }
++    }
++    for (; v < n_vocab; ++v) {
++        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
++        const float s = dot_bf16_u4(q, pr);
++        if (lane == 0) col[v] = __ldg(logits + v) + s;
++    }
++}
++
++// Fused gather + confidence + Markov bias writing `col_batch` for stochastic sampling (batched).
++__global__ void __launch_bounds__(256) k_markov_bias_conf_batch(
++    const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2, const float* __restrict__ logits,
++    const float* __restrict__ conf_w_tail, const float* __restrict__ conf_hp, const int32_t* __restrict__ dtok_batch,
++    int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows, int conf_stride,
++    float* __restrict__ col_batch, float* __restrict__ dconf_batch) {
++    constexpr int kUnroll = 2;
++    __shared__ float sp[kDsparkMaxBatchSlots][kMarkovRank];
++    __shared__ float red[8];
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++
++    for (int s = 0; s < n_slots; ++s) {
++        const int32_t tok = dtok_batch[(size_t) s * tok_stride + step_i];
++        sp[s][threadIdx.x] = bf16f(w1[(size_t) tok * kMarkovRank + threadIdx.x]);
++    }
++    __syncthreads();
++
++    if ((int) blockIdx.x < n_slots && dconf_batch) {
++        const int s = (int) blockIdx.x;
++        const float* chp = conf_hp + ((size_t) s * conf_stride + step_i) * kMarkovRank;
++        float cs = chp[threadIdx.x] + conf_w_tail[threadIdx.x] * sp[s][threadIdx.x];
++        cs = block_sum(cs, red);
++        if (threadIdx.x == 0) dconf_batch[(size_t) s * conf_stride + step_i] = 1.f / (1.f + expf(-cs));
++    }
++
++    const int warp_id = (int) blockIdx.x * 8 + warp;
++    const int total_warps = (int) gridDim.x * 8;
++    const size_t log_stride = (size_t) slot_logit_rows * n_vocab;
++
++    int v = warp_id * kUnroll;
++    const int step_v = total_warps * kUnroll;
++    const int limit_u = n_vocab - (kUnroll - 1);
++    for (; v < limit_u; v += step_v) {
++        uint4 qs[kUnroll];
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u)
++            qs[u] = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) (v + u) * kMarkovRank + lane * 8));
++#pragma unroll
++        for (int u = 0; u < kUnroll; ++u) {
++            float wv[8];
++            unpack_bf16_u4(qs[u], wv);
++            const float* log_p = logits + ((size_t) step_i * n_vocab + v + u);
++            float* col_p = col_batch + (v + u);
++            for (int s = 0; s < n_slots; ++s) {
++                float acc = 0.f;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
++                    acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
++                }
++                acc = warp_sum(acc);
++                if (lane == 0) *col_p = __ldg(log_p) + acc;
++                log_p += log_stride;
++                col_p += (size_t) n_vocab;
++            }
++        }
++    }
++    for (; v < n_vocab; ++v) {
++        const uint4 q = __ldg(reinterpret_cast<const uint4*>(w2 + (size_t) v * kMarkovRank + lane * 8));
++        float wv[8];
++        unpack_bf16_u4(q, wv);
++        const float* log_p = logits + ((size_t) step_i * n_vocab + v);
++        float* col_p = col_batch + v;
++        for (int s = 0; s < n_slots; ++s) {
++            float acc = 0.f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                acc += wv[2 * j] * sp[s][lane * 8 + 2 * j];
++                acc += wv[2 * j + 1] * sp[s][lane * 8 + 2 * j + 1];
++            }
++            acc = warp_sum(acc);
++            if (lane == 0) *col_p = __ldg(log_p) + acc;
++            log_p += log_stride;
++            col_p += (size_t) n_vocab;
++        }
++    }
++}
++
++}  // namespace
++
++size_t dspark_markov_workspace_bytes() { return sizeof(FusedMarkovWs); }
++
++void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int n_steps, int n_hidden, int n_slots,
++                   int conf_stride, float* conf_hp, void* stream) {
++    if (n_steps <= 0 || n_slots <= 0) return;
++    k_conf_h<<<dim3((unsigned) n_steps, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
++        w, hcout, h_rows_per_slot, n_hidden, conf_stride, conf_hp);
++    check_cuda("dspark_conf_h");
++}
++
++void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
++                               const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
++                               float* conf_out, void* workspace, void* stream) {
++    if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_step_greedy: empty vocab");
++    const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
++    const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
++    k_markov_step_greedy<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
++        w1, w2, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, tok_out, conf_out,
++        static_cast<FusedMarkovWs*>(workspace));
++    check_cuda("dspark_markov_step_greedy");
++}
++
++void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
++                                     const float* conf_w_tail, const float* conf_hp, int32_t* dtok_batch,
++                                     int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
++                                     int conf_stride, float* dconf_batch, void* workspace, void* stream) {
++    if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
++        throw std::invalid_argument("dspark_markov_step_greedy_batch: shape");
++    const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
++    auto* ws = static_cast<FusedMarkovWs*>(workspace);
++    auto st = (cudaStream_t) stream;
++    if (n_slots == 2) {
++        k_markov_step_greedy_batch_reg<2><<<(unsigned) blocks, 256, 0, st>>>(
++            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
++            conf_stride, dconf_batch, ws);
++    } else if (n_slots == 3) {
++        k_markov_step_greedy_batch_reg<3><<<(unsigned) blocks, 256, 0, st>>>(
++            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
++            conf_stride, dconf_batch, ws);
++    } else if (n_slots == 4) {
++        k_markov_step_greedy_batch_reg<4><<<(unsigned) blocks, 256, 0, st>>>(
++            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, slot_logit_rows,
++            conf_stride, dconf_batch, ws);
++    } else {
++        const bool aligned4 = (n_vocab % 4 == 0) && ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u);
++        k_markov_step_greedy_batch_lane<<<(unsigned) blocks, 256, 0, st>>>(
++            w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
++            conf_stride, aligned4, dconf_batch, ws);
++    }
++    check_cuda("dspark_markov_step_greedy_batch");
++}
++
++void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
++                             const float* conf_hp_row, const int32_t* tok_in, int n_vocab, float* col, float* conf_out,
++                             void* stream) {
++    if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_bias_conf: empty vocab");
++    const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
++    const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
++    k_markov_bias_conf<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
++        w1, w2, logits, conf_w_tail, conf_hp_row, tok_in, n_vocab, aligned4, col, conf_out);
++    check_cuda("dspark_markov_bias_conf");
++}
++
++void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const float* logits,
++                                   const float* conf_w_tail, const float* conf_hp, const int32_t* dtok_batch,
++                                   int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
++                                   int conf_stride, float* col_batch, float* dconf_batch, void* stream) {
++    if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
++        throw std::invalid_argument("dspark_markov_bias_conf_batch: shape");
++    const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
++    k_markov_bias_conf_batch<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
++        w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,
++        conf_stride, col_batch, dconf_batch);
++    check_cuda("dspark_markov_bias_conf_batch");
++}
++
++}  // namespace basalt::models::deepseek41
+diff --git a/src/models/deepseek41/dspark_moe.cu b/src/models/deepseek41/dspark_moe.cu
+new file mode 100644
+--- /dev/null
++++ b/src/models/deepseek41/dspark_moe.cu
+@@ -0,0 +1,549 @@
++// src/models/deepseek41/dspark_moe.cu - grouped cp.async MXFP4 MoE kernels for the DSpark drafter
++// (see dspark_kernels.hpp).
++#include "models/deepseek41/dspark_kernels.hpp"
++
++#include "basalt/kernels/mxfp4_scale.hpp"
++#include "basalt/kernels/pdl.hpp"
++#include "basalt/kernels/q8_1_fm.cuh"
++#include <stdexcept>
++#include <string>
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++
++namespace basalt::models::deepseek41 {
++namespace {
++
++constexpr int kMaxGroupPairs = 256;
++constexpr int kDownBlks2304 = 2304 / kMxfp4BlockElems;   // 72
++
++struct Q81 {
++    __half2 ds;
++    int8_t qs[32];
++};
++
++struct MoeGroupWs {
++    int32_t n_groups;
++    int32_t n_dead;
++    int32_t grp_exp[kMaxGroupPairs];
++    int32_t grp_start[kMaxGroupPairs + 1];
++    int32_t ent_pair[kMaxGroupPairs];
++    int32_t ent_tok[kMaxGroupPairs];
++    int32_t dead_pair[kMaxGroupPairs];
++};
++
++// E2M1 values doubled to signed bytes via register prmt.b32, matching e2m1x4 bit-for-bit.
++__device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
++    uint32_t a, b;
++    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
++    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
++    return a + b - 0x7f7f7f7fu;
++}
++
++__device__ __forceinline__ int2 mx4_signed_pair(uint32_t word) {
++    const uint32_t a = mx4_four(word), b = mx4_four(word >> 16);
++    return make_int2((int) __byte_perm(a, b, 0x6420), (int) __byte_perm(a, b, 0x7531));
++}
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
++    return v;
++}
++
++__device__ __forceinline__ void cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
++    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
++    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
++}
++
++__device__ __forceinline__ void cp_async_commit() {
++    asm volatile("cp.async.commit_group;\n" ::: "memory");
++}
++
++template <int N>
++__device__ __forceinline__ void cp_async_wait() {
++    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
++}
++
++void check_cuda(const char* what) {
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) throw std::runtime_error(std::string(what)+": "+cudaGetErrorString(e));
++}
++
++// Single-warp expert grouping for pairs <= 32 via hardware match_any.
++__global__ void __launch_bounds__(32) k_moe_group_warp(const int32_t* ids, int pairs, int k,
++                                                       const int32_t* live, int live_stride,
++                                                       MoeGroupWs* __restrict__ ws) {
++    kernels::pdl_wait();
++    kernels::pdl_launch_dependents();
++    __shared__ int32_t s_start[33];
++    const int p = (int) threadIdx.x;
++    const uint32_t active_mask = pairs == 32 ? 0xffffffffu : ((1u << pairs) - 1u);
++    bool is_live = false;
++    int e = -1;
++    if (p < pairs) {
++        is_live = true;
++        if (live) {
++            const int t = p / k;
++            const int lim = live_stride > 0 ? live[t / live_stride] : *live;
++            const int loc = live_stride > 0 ? (t % live_stride) : t;
++            is_live = loc < lim;
++        }
++        if (is_live) e = ids[p];
++    }
++    const uint32_t live_mask = __ballot_sync(0xffffffffu, is_live);
++    const uint32_t dead_mask = active_mask & ~live_mask;
++    if (p < pairs && !is_live) {
++        ws->dead_pair[__popc(dead_mask & ((1u << p) - 1u))] = p;
++    }
++    int g = 0, rank = 0;
++    bool is_leader = false;
++    if (is_live) {
++        const uint32_t eq = __match_any_sync(live_mask, e);
++        const int leader = __ffs(eq) - 1;
++        const uint32_t leaders = __ballot_sync(live_mask, p == leader);
++        g = __popc(leaders & ((1u << leader) - 1u));
++        rank = __popc(eq & ((1u << p) - 1u));
++        is_leader = p == leader;
++        if (is_leader) {
++            ws->grp_exp[g] = e;
++            s_start[g] = __popc(eq);
++        }
++    }
++    const int ng = __popc(__ballot_sync(0xffffffffu, is_leader));
++    __syncwarp();
++    const int my_cnt = p < ng ? s_start[p] : 0;
++    int val = my_cnt;
++#pragma unroll
++    for (int off = 1; off < 32; off <<= 1) {
++        const int up = __shfl_up_sync(0xffffffffu, val, off);
++        if (p >= off) val += up;
++    }
++    const int excl = val - my_cnt;
++    if (p < ng) {
++        s_start[p] = excl;
++        ws->grp_start[p] = excl;
++    }
++    if (p == 0) {
++        ws->n_groups = ng;
++        ws->n_dead = __popc(dead_mask);
++        ws->grp_start[ng] = __popc(live_mask);
++    }
++    __syncwarp();
++    if (is_live) {
++        const int dst = s_start[g] + rank;
++        ws->ent_pair[dst] = p;
++        ws->ent_tok[dst] = p / k;
++    }
++}
++
++// Single-block expert grouping for pairs <= kMaxGroupPairs via bitonic sort in shared memory.
++__global__ void __launch_bounds__(256) k_moe_group_block(const int32_t* ids, int pairs, int k,
++                                                         const int32_t* live, int live_stride,
++                                                         MoeGroupWs* __restrict__ ws) {
++    kernels::pdl_wait();
++    kernels::pdl_launch_dependents();
++    __shared__ uint64_t keys[kMaxGroupPairs];
++    __shared__ int32_t s_n_live, s_n_dead;
++    const int tid = (int) threadIdx.x;
++    if (tid == 0) {
++        int nl = 0, nd = 0;
++        for (int p = 0; p < pairs; ++p) {
++            bool ok = true;
++            if (live) {
++                const int t = p / k;
++                const int lim = live_stride > 0 ? live[t / live_stride] : *live;
++                const int loc = live_stride > 0 ? (t % live_stride) : t;
++                ok = loc < lim;
++            }
++            if (ok) {
++                keys[nl++] = (uint64_t(uint32_t(ids[p])) << 32) | uint32_t(p);
++            } else {
++                ws->dead_pair[nd++] = p;
++            }
++        }
++        s_n_live = nl;
++        s_n_dead = nd;
++    }
++    __syncthreads();
++    const int nl = s_n_live;
++    int pow2 = 1;
++    while (pow2 < nl) pow2 <<= 1;
++    if (tid >= nl && tid < pow2) keys[tid] = ~uint64_t(0);
++    __syncthreads();
++    for (int sz = 2; sz <= pow2; sz <<= 1) {
++        for (int stride = sz >> 1; stride > 0; stride >>= 1) {
++            if (tid < pow2) {
++                const int partner = tid ^ stride;
++                if (partner > tid) {
++                    const bool asc = (tid & sz) == 0;
++                    const uint64_t a = keys[tid], b = keys[partner];
++                    if ((a > b) == asc) {
++                        keys[tid] = b;
++                        keys[partner] = a;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    if (tid < nl) {
++        const int p = int(uint32_t(keys[tid]));
++        ws->ent_pair[tid] = p;
++        ws->ent_tok[tid] = p / k;
++    }
++    if (tid == 0) {
++        int ng = 0, prev_e = -1;
++        for (int i = 0; i < nl; ++i) {
++            const int e = int(uint32_t(keys[i] >> 32));
++            if (i == 0 || e != prev_e) {
++                ws->grp_exp[ng] = e;
++                ws->grp_start[ng] = i;
++                ++ng;
++                prev_e = e;
++            }
++        }
++        ws->grp_start[ng] = nl;
++        ws->n_groups = ng;
++        ws->n_dead = s_n_dead;
++    }
++}
++
++// Unpacks one MXFP4 block from shared memory into non-interleaved (lo, hi) int8x4 quads so q8_1 activations dot
++// without per-token byte permutations. Exact integer sum matches row_dot bit-for-bit.
++__device__ __forceinline__ void unpack_mxfp4_block_smem(const uint8_t* __restrict__ s_slice, int b_local,
++                                                        float& scale, int (&w_lo)[4], int (&w_hi)[4]) {
++    const int off = b_local * kMxfp4BlockBytes;
++    const int sh = (b_local & 3) * 8;
++    const uint32_t* wp = reinterpret_cast<const uint32_t*>(s_slice + (off & ~3));
++    const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3], w4 = wp[4];
++    scale = mxfp4_scale((uint8_t) ((w0 >> sh) & 0xff));
++    const uint32_t ns[4] = {
++        __funnelshift_rc(w0, w1, sh + 8),
++        __funnelshift_rc(w1, w2, sh + 8),
++        __funnelshift_rc(w2, w3, sh + 8),
++        __funnelshift_rc(w3, w4, sh + 8),
++    };
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        const int2 p = mx4_signed_pair(ns[k]);
++        w_lo[k] = p.x;
++        w_hi[k] = p.y;
++    }
++}
++
++template <int WARPS, int NC>
++__device__ __forceinline__ void gu_paired_chunk(const uint8_t* __restrict__ gw_row0,
++                                                const uint8_t* __restrict__ uw_row0, size_t step_bytes, int n_passes,
++                                                int nb, uint8_t* __restrict__ sw_w, const Q81* __restrict__ x,
++                                                const int (&tok)[NC], float clamp, int warp, int lane,
++                                                float (&h_smem)[5][32]) {
++    constexpr int kRowGroups = 32 / WARPS;
++    auto issue_slice = [&](int q, int it, int buf) {
++        uint8_t* dst = sw_w + buf * 1088;
++        const size_t off = (size_t) q * step_bytes + (size_t) it * 544;
++        const uint8_t* gp = gw_row0 + off;
++        const uint8_t* up = uw_row0 + off;
++        cp_async_ca_16(dst + lane * 16, gp + lane * 16);
++        if (lane < 2) cp_async_ca_16(dst + (32 + lane) * 16, gp + (32 + lane) * 16);
++        cp_async_ca_16(dst + 544 + lane * 16, up + lane * 16);
++        if (lane < 2) cp_async_ca_16(dst + 544 + (32 + lane) * 16, up + (32 + lane) * 16);
++        cp_async_commit();
++    };
++    const int total_steps = kRowGroups * n_passes;
++    issue_slice(0, 0, 0);
++    float acc_g[NC], acc_u[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        acc_g[c] = 0.f;
++        acc_u[c] = 0.f;
++    }
++
++    for (int step = 0; step < total_steps; ++step) {
++        const int cur = step & 1, nxt = cur ^ 1;
++        const int q = step / n_passes, it = step % n_passes;
++        if (step + 1 < total_steps) {
++            issue_slice((step + 1) / n_passes, (step + 1) % n_passes, nxt);
++            cp_async_wait<1>();
++        } else {
++            cp_async_wait<0>();
++        }
++        __syncwarp();
++        const uint8_t* s_g = sw_w + cur * 1088;
++        const uint8_t* s_u = s_g + 544;
++        float sg, su;
++        int wg_lo[4], wg_hi[4], wu_lo[4], wu_hi[4];
++        unpack_mxfp4_block_smem(s_g, lane, sg, wg_lo, wg_hi);
++        unpack_mxfp4_block_smem(s_u, lane, su, wu_lo, wu_hi);
++        const int b = lane + 32 * it;
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            const Q81* xb = x + (size_t) tok[c] * nb + b;
++            const int* qp = reinterpret_cast<const int*>(xb->qs);
++            int qv[8];
++#pragma unroll
++            for (int k = 0; k < 8; ++k) qv[k] = __ldg(qp + k);
++            const float xd = __low2float(__ldg(&xb->ds));
++            int dg = 0, du = 0;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                dg = __dp4a(wg_lo[k], qv[k], dg);
++                dg = __dp4a(wg_hi[k], qv[k + 4], dg);
++                du = __dp4a(wu_lo[k], qv[k], du);
++                du = __dp4a(wu_hi[k], qv[k + 4], du);
++            }
++            acc_g[c] += sg * (xd * (float) dg);
++            acc_u[c] += su * (xd * (float) du);
++        }
++        if (it == n_passes - 1) {
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                const float vg = warp_sum(acc_g[c]);
++                const float vu = warp_sum(acc_u[c]);
++                if (lane == 0) {
++                    const float g_val = fminf(vg, clamp);
++                    const float u_val = fminf(fmaxf(vu, -clamp), clamp);
++                    h_smem[c][q * WARPS + warp] = g_val / (1.f + __expf(-g_val)) * u_val;
++                }
++                acc_g[c] = 0.f;
++                acc_u[c] = 0.f;
++            }
++        }
++    }
++}
++
++// Grid (n_ff / 32, max_pairs): 16 warps process 32 rows (2 row-groups) of paired gate+up for one distinct expert group,
++// streaming 32-block (544-byte) slices via double-buffered 16-byte cp.async.ca and quantizing up to 5 tokens in parallel.
++__global__ void __launch_bounds__(512, 2) k_gate_up_cpasync(const uint8_t* __restrict__ gw,
++                                                            const uint8_t* __restrict__ uw, int n_in, int n_ff,
++                                                            const Q81* x, const MoeGroupWs* ws, float clamp,
++                                                            kernels::Q81Fm* __restrict__ h_q8) {
++    kernels::pdl_wait();
++    kernels::pdl_launch_dependents();
++    constexpr int kWarps = 16;
++    __shared__ alignas(16) uint8_t sw[kWarps * 2 * 1088];
++    __shared__ float h_smem[5][32];
++    const int ng = ws->n_groups;
++    const int g = (int) blockIdx.y;
++    if (g >= ng) return;
++    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
++    const int nb = n_in / kMxfp4BlockElems;
++    const int n_passes = nb / 32;
++    const size_t row_bytes = (size_t) nb * kMxfp4BlockBytes;
++    const int e = ws->grp_exp[g];
++    const int r0 = (int) blockIdx.x * 32 + warp;
++    const uint8_t* gw_row0 = gw + ((size_t) e * n_ff + r0) * row_bytes;
++    const uint8_t* uw_row0 = uw + ((size_t) e * n_ff + r0) * row_bytes;
++    const size_t step_bytes = (size_t) kWarps * row_bytes;
++    uint8_t* sw_w = sw + warp * (2 * 1088);
++
++    const int e0 = ws->grp_start[g], e1 = ws->grp_start[g + 1];
++    for (int ei = e0; ei < e1; ei += 5) {
++        const int n = min(5, e1 - ei);
++        if (n == 1) {
++            const int tok[1] = {ws->ent_tok[ei]};
++            gu_paired_chunk<kWarps, 1>(gw_row0, uw_row0, step_bytes, n_passes, nb, sw_w, x, tok, clamp, warp, lane,
++                                       h_smem);
++        } else if (n == 2) {
++            const int tok[2] = {ws->ent_tok[ei], ws->ent_tok[ei + 1]};
++            gu_paired_chunk<kWarps, 2>(gw_row0, uw_row0, step_bytes, n_passes, nb, sw_w, x, tok, clamp, warp, lane,
++                                       h_smem);
++        } else if (n == 3) {
++            const int tok[3] = {ws->ent_tok[ei], ws->ent_tok[ei + 1], ws->ent_tok[ei + 2]};
++            gu_paired_chunk<kWarps, 3>(gw_row0, uw_row0, step_bytes, n_passes, nb, sw_w, x, tok, clamp, warp, lane,
++                                       h_smem);
++        } else if (n == 4) {
++            const int tok[4] = {ws->ent_tok[ei], ws->ent_tok[ei + 1], ws->ent_tok[ei + 2], ws->ent_tok[ei + 3]};
++            gu_paired_chunk<kWarps, 4>(gw_row0, uw_row0, step_bytes, n_passes, nb, sw_w, x, tok, clamp, warp, lane,
++                                       h_smem);
++        } else {
++            const int tok[5] = {ws->ent_tok[ei], ws->ent_tok[ei + 1], ws->ent_tok[ei + 2], ws->ent_tok[ei + 3],
++                                ws->ent_tok[ei + 4]};
++            gu_paired_chunk<kWarps, 5>(gw_row0, uw_row0, step_bytes, n_passes, nb, sw_w, x, tok, clamp, warp, lane,
++                                       h_smem);
++        }
++        __syncthreads();
++        if (warp < n) {
++            const int pair = ws->ent_pair[ei + warp];
++            kernels::q8_1_store_fm(h_smem[warp][lane], h_q8,
++                                   (size_t) pair * (size_t) (n_ff / 32) + (size_t) blockIdx.x, lane);
++        }
++        __syncthreads();
++    }
++}
++
++template <int NFF_BLKS, int NC>
++__device__ __forceinline__ void down_pair_dot(const uint8_t* __restrict__ sw_w, const Q81* __restrict__ h,
++                                              const int (&pair)[NC], int lane, int n_out, int r0,
++                                              float* __restrict__ d) {
++    constexpr int kRowB = NFF_BLKS * kMxfp4BlockBytes;
++    constexpr int kIters = (NFF_BLKS + 31) / 32;
++    const uint8_t* sr0 = sw_w;
++    const uint8_t* sr1 = sw_w + kRowB;
++    float a0[NC], a1[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        a0[c] = 0.f;
++        a1[c] = 0.f;
++    }
++#pragma unroll
++    for (int it = 0; it < kIters; ++it) {
++        const int b = lane + 32 * it;
++        if (b < NFF_BLKS) {
++            float sc0, sc1;
++            int w0_lo[4], w0_hi[4], w1_lo[4], w1_hi[4];
++            unpack_mxfp4_block_smem(sr0, b, sc0, w0_lo, w0_hi);
++            unpack_mxfp4_block_smem(sr1, b, sc1, w1_lo, w1_hi);
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                const Q81* hb = h + (size_t) pair[c] * NFF_BLKS + b;
++                const int* qp = reinterpret_cast<const int*>(hb->qs);
++                int qv[8];
++#pragma unroll
++                for (int k = 0; k < 8; ++k) qv[k] = __ldg(qp + k);
++                const float xd = __low2float(__ldg(&hb->ds));
++                int s0 = 0, s1 = 0;
++#pragma unroll
++                for (int k = 0; k < 4; ++k) {
++                    s0 = __dp4a(w0_lo[k], qv[k], s0);
++                    s0 = __dp4a(w0_hi[k], qv[k + 4], s0);
++                    s1 = __dp4a(w1_lo[k], qv[k], s1);
++                    s1 = __dp4a(w1_hi[k], qv[k + 4], s1);
++                }
++                a0[c] += sc0 * (xd * (float) s0);
++                a1[c] += sc1 * (xd * (float) s1);
++            }
++        }
++    }
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        const float o0 = warp_sum(a0[c]);
++        const float o1 = warp_sum(a1[c]);
++        if (lane == 0) {
++            d[(size_t) pair[c] * n_out + r0 + 0] = o0;
++            d[(size_t) pair[c] * n_out + r0 + 1] = o1;
++        }
++    }
++}
++
++// Grid (n_out / 16, max_pairs): 16 contiguous rows streamed via cooperative 256-thread cp.async.ca; weights are
++// preloaded ahead of pdl_wait() (ws was written before k_gate_up_cpasync released its dependents).
++// Inactive pairs (when has_live is true) are zeroed in the trailing y-slots [n_groups, n_groups + n_dead).
++template <int NFF_BLKS>
++__global__ void __launch_bounds__(256, 4) k_down_cpasync(const uint8_t* __restrict__ dw, int n_out, const Q81* h,
++                                                         const MoeGroupWs* ws, bool has_live,
++                                                         float* __restrict__ d) {
++    constexpr int kRowB = NFF_BLKS * kMxfp4BlockBytes;
++    constexpr int kPairB = 2 * kRowB;
++    constexpr int kBlkU4 = (16 * kRowB) / 16;
++    __shared__ alignas(16) uint8_t sw[8 * kPairB];
++    const int ng = ws->n_groups;
++    const int by = (int) blockIdx.y;
++    const int tid = (int) threadIdx.x;
++    const int warp = tid >> 5, lane = tid & 31;
++    const int blk_r0 = (int) blockIdx.x * 16;
++    const int r0 = blk_r0 + warp * 2;
++    if (by >= ng) {
++        kernels::pdl_wait();
++        kernels::pdl_launch_dependents();
++        if (has_live && by < ng + ws->n_dead) {
++            const int dp = ws->dead_pair[by - ng];
++            if (lane < 2) d[(size_t) dp * n_out + r0 + lane] = 0.f;
++        }
++        return;
++    }
++    const int e = ws->grp_exp[by];
++    const uint8_t* blk_src = dw + ((size_t) e * n_out + blk_r0) * kRowB;
++    constexpr int kFull = kBlkU4 / 256, kRem = kBlkU4 % 256;
++#pragma unroll
++    for (int i = 0; i < kFull; ++i) {
++        const int u = i * 256 + tid;
++        cp_async_ca_16(sw + u * 16, blk_src + u * 16);
++    }
++    if constexpr (kRem > 0) {
++        if (tid < kRem) {
++            const int u = kFull * 256 + tid;
++            cp_async_ca_16(sw + u * 16, blk_src + u * 16);
++        }
++    }
++    cp_async_commit();
++    kernels::pdl_wait();
++    kernels::pdl_launch_dependents();
++    cp_async_wait<0>();
++    __syncthreads();
++    uint8_t* sw_w = sw + warp * kPairB;
++
++    const int e0 = ws->grp_start[by], e1 = ws->grp_start[by + 1];
++    for (int ei = e0; ei < e1; ei += 5) {
++        const int n = min(5, e1 - ei);
++        if (n == 1) {
++            const int ps[1] = {ws->ent_pair[ei]};
++            down_pair_dot<NFF_BLKS, 1>(sw_w, h, ps, lane, n_out, r0, d);
++        } else if (n == 2) {
++            const int ps[2] = {ws->ent_pair[ei], ws->ent_pair[ei + 1]};
++            down_pair_dot<NFF_BLKS, 2>(sw_w, h, ps, lane, n_out, r0, d);
++        } else if (n == 3) {
++            const int ps[3] = {ws->ent_pair[ei], ws->ent_pair[ei + 1], ws->ent_pair[ei + 2]};
++            down_pair_dot<NFF_BLKS, 3>(sw_w, h, ps, lane, n_out, r0, d);
++        } else if (n == 4) {
++            const int ps[4] = {ws->ent_pair[ei], ws->ent_pair[ei + 1], ws->ent_pair[ei + 2], ws->ent_pair[ei + 3]};
++            down_pair_dot<NFF_BLKS, 4>(sw_w, h, ps, lane, n_out, r0, d);
++        } else {
++            const int ps[5] = {ws->ent_pair[ei], ws->ent_pair[ei + 1], ws->ent_pair[ei + 2], ws->ent_pair[ei + 3],
++                               ws->ent_pair[ei + 4]};
++            down_pair_dot<NFF_BLKS, 5>(sw_w, h, ps, lane, n_out, r0, d);
++        }
++    }
++}
++
++}  // namespace
++
++size_t dspark_moe_group_workspace_bytes() { return sizeof(MoeGroupWs); }
++
++void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
++                      void* workspace, void* stream) {
++    const int pairs = n_tokens * k;
++    if (n_tokens <= 0 || k <= 0 || pairs > kMaxGroupPairs)
++        throw std::invalid_argument("dspark_moe_group: pairs out of range");
++    auto* ws = static_cast<MoeGroupWs*>(workspace);
++    if (pairs <= 32) {
++        kernels::launch_pdl(k_moe_group_warp, dim3(1), dim3(32), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
++                            live_stride, ws);
++    } else {
++        kernels::launch_pdl(k_moe_group_block, dim3(1), dim3(256), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
++                            live_stride, ws);
++    }
++    check_cuda("dspark_moe_group");
++}
++
++void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1,
++                                const void* group_ws, int max_pairs, float clamp, void* h_q8_1, void* stream) {
++    if (n_in < 1024 || n_in % 1024 != 0 || n_ff <= 0 || n_ff % 32 != 0 || max_pairs <= 0 ||
++        max_pairs > kMaxGroupPairs || (reinterpret_cast<uintptr_t>(gate_w) & 15u) != 0u ||
++        (reinterpret_cast<uintptr_t>(up_w) & 15u) != 0u) {
++        throw std::invalid_argument("dspark_moe_gate_up_grouped: shape or alignment");
++    }
++    const dim3 grid((unsigned) (n_ff / 32), (unsigned) max_pairs);
++    kernels::launch_pdl(k_gate_up_cpasync, grid, dim3(512), 0, (cudaStream_t) stream,
++                        static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), n_in, n_ff,
++                        static_cast<const Q81*>(x_q8_1), static_cast<const MoeGroupWs*>(group_ws), clamp,
++                        static_cast<kernels::Q81Fm*>(h_q8_1));
++    check_cuda("dspark_moe_gate_up_grouped");
++}
++
++void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const void* group_ws,
++                             int max_pairs, bool has_live, float* d, void* stream) {
++    if (n_ff != 2304 || n_out <= 0 || n_out % 16 != 0 || max_pairs <= 0 || max_pairs > kMaxGroupPairs ||
++        (reinterpret_cast<uintptr_t>(down_w) & 15u) != 0u) {
++        throw std::invalid_argument("dspark_moe_down_grouped: shape or alignment");
++    }
++    const dim3 grid((unsigned) (n_out / 16), (unsigned) max_pairs);
++    kernels::launch_pdl(k_down_cpasync<kDownBlks2304>, grid, dim3(256), 0, (cudaStream_t) stream,
++                        static_cast<const uint8_t*>(down_w), n_out, static_cast<const Q81*>(h_q8_1),
++                        static_cast<const MoeGroupWs*>(group_ws), has_live, d);
++    check_cuda("dspark_moe_down_grouped");
++}
++
++}  // namespace basalt::models::deepseek41
+diff --git a/src/models/deepseek41/dspark_parity.cpp b/src/models/deepseek41/dspark_parity.cpp
+--- a/src/models/deepseek41/dspark_parity.cpp
++++ b/src/models/deepseek41/dspark_parity.cpp
+@@ -4,6 +4,7 @@
+ #include "dspark_parity_util.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
++#include "basalt/kernels/pdl.hpp"
+ #include "basalt/kernels/sampler.hpp"
+ #include "basalt/models/deepseek41/kernels.hpp"
+ #include "models/deepseek41/dspark.hpp"
+@@ -204,6 +205,86 @@
+         std::printf("%-22s %s\n", "moe width indep", same ? "bitwise" : "FAIL");
+         if (!same) ++failures;
+     }
++    {   // grouped cp.async MoE: bitwise match on full block (kFrozen), live=2, live=0, duplicate experts, and T=1
++        Dev<uint8_t> dgws(dspark_moe_group_workspace_bytes());
++        Dev<uint8_t> ghq(basalt::kernels::native_q8_1_bytes(kT * kK * kFF, 1));
++        Dev<float> gout((size_t) kT * kK * kOut);
++        dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws.p, qs);
++        dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
++        dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, false, gout.p, qs);
++        check(cudaStreamSynchronize(qs), "grouped moe");
++        bool gok = ghq.down() == hq_got && gout.down() == o_got;
++
++        // live = 2 (live pairs match, dead pairs exact zero)
++        Dev<int32_t> dlive2(std::vector<int32_t>{2});
++        check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison");
++        dspark_moe_group(did.p, kT, kK, dlive2.p, 0, dgws.p, qs);
++        dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
++        dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, true, gout.p, qs);
++        check(cudaStreamSynchronize(qs), "grouped moe live=2");
++        const auto go2 = gout.down();
++        const auto gh2 = ghq.down();
++        const size_t live_hq = basalt::kernels::native_q8_1_bytes(2 * kK * kFF, 1), live_o = (size_t) 2 * kK * kOut;
++        gok = gok && std::memcmp(o_got.data(), go2.data(), live_o * 4) == 0 &&
++              std::memcmp(hq_got.data(), gh2.data(), live_hq) == 0;
++        for (size_t i = live_o; i < go2.size(); ++i) gok = gok && go2[i] == 0.f;
++
++        // live = 0 (all dead -> all exact zero)
++        Dev<int32_t> dlive0(std::vector<int32_t>{0});
++        check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison0");
++        dspark_moe_group(did.p, kT, kK, dlive0.p, 0, dgws.p, qs);
++        dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
++        dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, true, gout.p, qs);
++        check(cudaStreamSynchronize(qs), "grouped moe live=0");
++        for (float v : gout.down()) gok = gok && v == 0.f;
++
++        // heavy expert sharing (all 15 pairs from 2 experts, >5 pairs in a single group)
++        std::vector<int32_t> dup_ids(kT * kK);
++        for (int p = 0; p < kT * kK; ++p) dup_ids[p] = (p % 2 == 0) ? 3 : 11;
++        Dev<int32_t> ddup(dup_ids);
++        Dev<uint8_t> rhq_d(dhq.n);
++        Dev<float> rout_d(dout.n);
++        dspark_moe_gate_up(dg.p, du.p, kIn, kFF, dxq.p, ddup.p, kT, kK, 10.f, nullptr, rhq_d.p, qs);
++        dspark_moe_down(dd.p, kFF, kOut, rhq_d.p, ddup.p, kT, kK, nullptr, rout_d.p, qs);
++        dspark_moe_group(ddup.p, kT, kK, nullptr, 0, dgws.p, qs);
++        dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
++        dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, false, gout.p, qs);
++        check(cudaStreamSynchronize(qs), "grouped moe dup");
++        gok = gok && ghq.down() == rhq_d.down() && gout.down() == rout_d.down();
++
++        std::printf("%-22s %s\n", "moe grouped cpasync", gok ? "bitwise" : "FAIL");
++        if (!gok) ++failures;
++
++        // PDL-chained grouped cp.async (exercises k_down_cpasync<72, true> weight preloading): full and live=2
++        bool pok = true;
++        {
++            check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl");
++            {
++                const basalt::kernels::PdlScope pdl(true, true);
++                dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws.p, qs);
++                dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
++                dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, false, gout.p, qs);
++            }
++            check(cudaStreamSynchronize(qs), "grouped moe pdl");
++            pok = pok && ghq.down() == hq_got && gout.down() == o_got;
++
++            check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl live=2");
++            {
++                const basalt::kernels::PdlScope pdl(true, true);
++                dspark_moe_group(did.p, kT, kK, dlive2.p, 0, dgws.p, qs);
++                dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws.p, kT * kK, 10.f, ghq.p, qs);
++                dspark_moe_down_grouped(dd.p, kFF, kOut, ghq.p, dgws.p, kT * kK, true, gout.p, qs);
++            }
++            check(cudaStreamSynchronize(qs), "grouped moe pdl live=2");
++            const auto gp2 = gout.down();
++            const auto ghp2 = ghq.down();
++            pok = pok && std::memcmp(o_got.data(), gp2.data(), live_o * 4) == 0 &&
++                  std::memcmp(hq_got.data(), ghp2.data(), live_hq) == 0;
++            for (size_t i = live_o; i < gp2.size(); ++i) pok = pok && gp2[i] == 0.f;
++        }
++        std::printf("%-22s %s\n", "moe grouped pdl", pok ? "bitwise" : "FAIL");
++        if (!pok) ++failures;
++    }
+ 
+     // ---- combine
+     std::vector<float> w(kT * kK), sh((size_t) kT * kOut);
+@@ -312,6 +393,39 @@
+     for (int i = 0; i < 5120; ++i) s += (double) cw[i] * hh[i];
+     for (int i = 0; i < 256; ++i) s += (double) cw[5120 + i] * p_ref[i];
+     verdict("confidence", dstest::compare(dcf.down(), std::vector<float>{(float) (1.0 / (1.0 + std::exp(-s)))}, 1e-3), 1e-5);
++    {   // fused solo Markov + conf + argmax and bias_conf vs standalone kernels (including ties and odd vocab)
++        Dev<float> dchp(256), dcol_f(kV), dcf_f(1), dcf_g(1);
++        Dev<int32_t> dtok_ref(1), dtok_f(1);
++        Dev<uint8_t> dam_ws(argmax_workspace_bytes()), dm_ws(dspark_markov_workspace_bytes());
++        check(cudaMemset(dam_ws.p, 0, dam_ws.n), "am_ws zero");
++        check(cudaMemset(dm_ws.p, 0, dm_ws.n), "m_ws zero");
++        argmax_index(dcol.p, kV, dtok_ref.p, dam_ws.p, qs);
++        dspark_conf_h(dcw.p, dhh.p, 1, 1, 5120, 1, 1, dchp.p, qs);
++        dspark_markov_bias_conf(dw1.p, dw2.p, dlog.p, dcw.p + 5120, dchp.p, dtok.p, kV, dcol_f.p, dcf_f.p, qs);
++        dspark_markov_step_greedy(dw1.p, dw2.p, dlog.p, dcw.p + 5120, dchp.p, dtok.p, kV, dtok_f.p, dcf_g.p, dm_ws.p,
++                                  qs);
++        check(cudaStreamSynchronize(qs), "fused markov solo");
++        const auto cf_ref = dcf.down();
++        bool fok = dcol.down() == dcol_f.down() && cf_ref == dcf_f.down() && cf_ref == dcf_g.down() &&
++                   dtok_ref.down() == dtok_f.down();
++        // non-multiple-of-4 vocab (1003) and tiny vocab (3) with exact ties
++        for (int tv : {1003, 3}) {
++            std::vector<float> tl((size_t) tv);
++            for (int v = 0; v < tv; ++v) tl[(size_t) v] = -1.0f;
++            tl[1] = 50.0f;
++            if (tv > 2) tl[(size_t) (tv - 1)] = 50.0f;
++            Dev<float> dtl(tl), dcl_r(tv), dcl_f(tv);
++            dspark_markov_bias(dw2.p, dp.p, dtl.p, tv, dcl_r.p, qs);
++            argmax_index(dcl_r.p, tv, dtok_ref.p, dam_ws.p, qs);
++            dspark_markov_bias_conf(dw1.p, dw2.p, dtl.p, dcw.p + 5120, dchp.p, dtok.p, tv, dcl_f.p, dcf_f.p, qs);
++            dspark_markov_step_greedy(dw1.p, dw2.p, dtl.p, dcw.p + 5120, dchp.p, dtok.p, tv, dtok_f.p, dcf_g.p,
++                                      dm_ws.p, qs);
++            check(cudaStreamSynchronize(qs), "fused markov odd v");
++            fok = fok && dcl_r.down() == dcl_f.down() && dtok_ref.down() == dtok_f.down() && cf_ref == dcf_g.down();
++        }
++        std::printf("%-22s %s\n", "markov fused solo", fok ? "bitwise" : "FAIL");
++        if (!fok) ++failures;
++    }
+ 
+     // ---- kept experts: the ranking's first per stage, topped up in index order, ascending
+     {
+@@ -402,6 +516,22 @@
+     const double bytes = (double) kT * kK * (2.0 * kFF * mxfp4_row_bytes(kIn) + (double) kOut * mxfp4_row_bytes(kFF));
+     std::printf("bench: 5 rows x top-3 expert layer %.1f us (%.0f GB/s of pair-reads)\n", 1000.0 * ms / kReps,
+                 bytes / (ms / kReps * 1e-3) / 1e9);
++    {
++        Dev<uint8_t> dgws_b(dspark_moe_group_workspace_bytes());
++        float ms_g = 0;
++        cudaEventRecord(e0, qs);
++        for (int i = 0; i < kReps; ++i) {
++            const basalt::kernels::PdlScope pdl(true, true);
++            dspark_moe_group(did.p, kT, kK, nullptr, 0, dgws_b.p, qs);
++            dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dxq.p, dgws_b.p, kT * kK, 10.f, dhq.p, qs);
++            dspark_moe_down_grouped(dd.p, kFF, kOut, dhq.p, dgws_b.p, kT * kK, false, dout.p, qs);
++        }
++        cudaEventRecord(e1, qs);
++        cudaEventSynchronize(e1);
++        cudaEventElapsedTime(&ms_g, e0, e1);
++        std::printf("bench: 5 rows x top-3 grouped cpasync+PDL %.1f us (%.0f GB/s of pair-reads)\n",
++                    1000.0 * ms_g / kReps, bytes / (ms_g / kReps * 1e-3) / 1e9);
++    }
+ 
+     // ---- staged latents: a verify window's rows projected together (8 slots, as DsparkDrafter::stage) and the accepted
+     // ones committed into a ring hold the bits a projection of only those rows would write (as DsparkDrafter::inject)
+diff --git a/src/models/deepseek41/dspark_parity_batch.cpp b/src/models/deepseek41/dspark_parity_batch.cpp
+--- a/src/models/deepseek41/dspark_parity_batch.cpp
++++ b/src/models/deepseek41/dspark_parity_batch.cpp
+@@ -334,6 +334,55 @@
+         std::printf("%-22s %s\n", "batch markov+argmax", ok ? "bitwise" : "FAIL");
+         if (!ok) ++failures;
+ 
++        // 4b. Fused batched Markov + conf + argmax and bias_conf across S = 1..8 (both reg and lane-owned paths)
++        {
++            Dev<float> dchp_b((size_t) kS * kT * 256), dfconf((size_t) kS * kT), dfcol((size_t) kS * kV);
++            Dev<uint8_t> dfws(dspark_markov_workspace_bytes());
++            check(cudaMemset(dfws.p, 0, dfws.n), "fws zero");
++            bool fok = true;
++            for (int ns : {1, 2, 3, 4, 5, 6, 7, 8}) {
++                Dev<int32_t> dftok(btok);
++                check(cudaMemset(dfconf.p, 0, dfconf.n * sizeof(float)), "fconf zero");
++                cudaGraph_t fg = nullptr;
++                cudaGraphExec_t fge = nullptr;
++                check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "fused batch capture begin");
++                dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, ns, kT, dchp_b.p, qs);
++                for (int i = 0; i < kSteps; ++i) {
++                    dspark_markov_step_greedy_batch(dw2.p, dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, dftok.p, kT + 1, i,
++                                                    kV, ns, kSteps, kT, dfconf.p, dfws.p, qs);
++                }
++                check(cudaStreamEndCapture(qs, &fg), "fused batch capture end");
++                check(cudaGraphInstantiateWithFlags(&fge, fg, 0), "fused batch instantiate");
++                cudaGraphDestroy(fg);
++                check(cudaGraphLaunch(fge, qs), "fused batch launch");
++                check(cudaStreamSynchronize(qs), "fused batch sync");
++                cudaGraphExecDestroy(fge);
++
++                const auto ft = dftok.down();
++                const auto fc = dfconf.down();
++                for (int s = 0; s < ns && fok; ++s) {
++                    for (int i = 0; i <= kSteps && fok; ++i)
++                        fok = ft[(size_t) s * (kT + 1) + i] == got_tok[(size_t) s * (kT + 1) + i];
++                    for (int i = 0; i < kSteps && fok; ++i)
++                        fok = std::memcmp(&fc[(size_t) s * kT + i], &got_conf[(size_t) s * kT + i], sizeof(float)) ==
++                              0;
++                }
++                // Also verify dspark_markov_bias_conf_batch on the last step against got_col_last
++                dspark_markov_bias_conf_batch(dw2.p, dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, dftok.p, kT + 1,
++                                              kSteps - 1, kV, ns, kSteps, kT, dfcol.p, dfconf.p, qs);
++                check(cudaStreamSynchronize(qs), "fused batch bias_conf");
++                const auto fcol = dfcol.down(), fc2 = dfconf.down();
++                for (int s = 0; s < ns && fok; ++s) {
++                    fok = std::memcmp(fcol.data() + (size_t) s * kV, got_col_last.data() + (size_t) s * kV,
++                                      (size_t) kV * sizeof(float)) == 0;
++                    fok = fok && std::memcmp(&fc2[(size_t) s * kT + (kSteps - 1)],
++                                             &got_conf[(size_t) s * kT + (kSteps - 1)], sizeof(float)) == 0;
++                }
++            }
++            std::printf("%-22s %s\n", "batch markov fused", fok ? "bitwise" : "FAIL");
++            if (!fok) ++failures;
++        }
++
+         // 5. dspark_sample_batch (mixed greedy + stochastic slots, graph-captured) vs solo dspark_sample_row
+         {
+             constexpr int kSS = 4;
+diff --git a/src/models/deepseek41/dspark_run.cpp b/src/models/deepseek41/dspark_run.cpp
+--- a/src/models/deepseek41/dspark_run.cpp
++++ b/src/models/deepseek41/dspark_run.cpp
+@@ -64,8 +64,9 @@
+         after(st, br_st, ev_br[0]);
+         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
+         const int32_t* live = l == kStages - 1 ? dlive : nullptr;
+-        dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
+-        dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
++        dspark_moe_group(ids, kT, kUsed, live, 0, moe_gws, st);
++        dspark_moe_gate_up_grouped(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, moe_gws, kT * kUsed, 10.f, moe_hq, st);
++        dspark_moe_down_grouped(s.down_exps.p, kFF, kN, moe_hq, moe_gws, kT * kUsed, live != nullptr, moe_d, st);
+         if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
+             kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
+         } else {
+@@ -93,6 +94,10 @@
+     const bool use_q6k_vhead = vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n);
+     const bool use_q80_vhead = !use_q6k_vhead && vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, n);
+     const bool use_cands = (use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
++    if (!use_cands && n > 0) {
++        after(st, br_st, ev_br[0]);
++        dspark_conf_h(conf_w, hcout, kT, n, kN, 1, kT, conf_hp, br_st);
++    }
+     const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
+     if (use_q6k_vhead) {
+         kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
+@@ -100,6 +105,29 @@
+         kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
+     } else {
+         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
++    }
++    if (!use_cands) {
++        if (n > 0) after(br_st, st, ev_br[1]);
++        const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
++        for (int i = 0; i < n; ++i) {
++            const float* chp = conf_hp + (size_t) i * kMarkovR;
++            if (draw_stochastic) {
++                dspark_markov_bias_conf(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V, col,
++                                        dconf + i, st);
++                dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
++                                  d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
++            } else {
++                dspark_markov_step_greedy(w1, w2, logits + (size_t) i * V, conf_w + kN, chp, tok0 + i, (int) V,
++                                          dtok + i + 1, dconf + i, markov_ws, st);
++            }
++        }
++        cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
++        cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
++        if (draw_stochastic) {
++            cudaMemcpyAsync(h_q_ids, d_q_ids, (size_t) n * kDsparkQMax * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
++            cudaMemcpyAsync(h_q_p, d_q_p, (size_t) n * kDsparkQMax * sizeof(float), cudaMemcpyDeviceToHost, st);
++        }
++        return;
+     }
+     const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
+     for (int i = 0; i < n; ++i) {
+diff --git a/src/models/deepseek41/kernels/attn.cmake b/src/models/deepseek41/kernels/attn.cmake
+--- a/src/models/deepseek41/kernels/attn.cmake
++++ b/src/models/deepseek41/kernels/attn.cmake
+@@ -5,8 +5,9 @@
+   src/models/deepseek41/kernels/attn_out.cu
+   src/models/deepseek41/kernels/attn_out_grouped.cu
+   src/models/deepseek41/kernels/prefill_attn.cu)
+-target_include_directories(deepseek41_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
++target_include_directories(deepseek41_attn PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+ target_link_libraries(deepseek41_attn PUBLIC kernels ${_gpu_runtime_target})
++set_target_properties(deepseek41_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+ 
+ if(BUILD_TESTING)
+   add_executable(ds41_attn_mqa_parity src/models/deepseek41/kernels/attn_mqa_parity.cpp)
+diff --git a/src/models/deepseek41/kernels/attn_index.cu b/src/models/deepseek41/kernels/attn_index.cu
+--- a/src/models/deepseek41/kernels/attn_index.cu
++++ b/src/models/deepseek41/kernels/attn_index.cu
+@@ -82,6 +82,12 @@
+ 
+ void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
+     if (n_tokens < 1 || n_tokens > kMaxRows || in % 8) throw std::invalid_argument("gemv_bf16: bad shape");
++    if (in == 1280 && n_tokens == 2) {
++        kernels::launch_pdl(gemv_bf16_1280_t2_kernel, dim3((out + kGemvWarps - 1) / kGemvWarps),
++                            dim3(32 * kGemvWarps), 0, as_stream(stream), w, x, n_tokens, out, y);
++        check_launch("gemv_bf16_1280");
++        return;
++    }
+     auto launch = [&]<int kTok>() {
+         const int n_chunks = (n_tokens + kTok - 1) / kTok;
+         kernels::launch_pdl(gemv_bf16_kernel<kTok>, dim3((out * n_chunks + kGemvWarps - 1) / kGemvWarps),
+@@ -93,6 +99,20 @@
+     else launch.template operator()<8>();
+     check_launch("gemv_bf16");
+ }
++
++void gemv_bf16_pair(const uint16_t* w0, const uint16_t* w1, const float* x, int n_tokens, int in, int out, float* y0,
++                    float* y1, void* stream) {
++    if (n_tokens > 1) {
++        gemv_bf16(w0, x, n_tokens, in, out, y0, stream);
++        gemv_bf16(w1, x, n_tokens, in, out, y1, stream);
++        return;
++    }
++    if (n_tokens < 1 || in % 8) throw std::invalid_argument("gemv_bf16_pair: bad shape");
++    kernels::launch_pdl(gemv_bf16_pair_kernel, dim3((out + kGemvWarps - 1) / kGemvWarps, 2),
++                        dim3(32 * kGemvWarps), 0, as_stream(stream), w0, w1, x, n_tokens, in, out, y0, y1);
++    check_launch("gemv_bf16_pair");
++}
++
+ 
+ void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
+                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream) {
+@@ -149,8 +169,8 @@
+     float* csc = ckv + kMaxT * kLatent;
+     float* pre = csc + kMaxT * kLatent;
+     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
+-    gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
+-    if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
++    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, n_tokens, a.n_embd, kLatent, ckv, csc, stream);
++    else gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
+     kernels::launch_pdl(compress_kernel, dim3(1), dim3(kLatent), 0, s, ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens,
+                         a.ratio, a.rms_eps, a.norm_w, a.rope_freq, a.state_kv, a.state_score, a.comp_kv, pre, row_of,
+                         a.format == CacheFormat::Fp8);
+@@ -168,8 +188,8 @@
+     float* csc = ckv + kMaxT * kLatent;
+     float* pre = csc + kMaxT * kLatent;
+     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
+-    gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
+-    if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
++    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, n_tokens, a.n_embd, kLatent, ckv, csc, stream);
++    else gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
+     kernels::launch_pdl(compress_batch_kernel, dim3(n_tokens), dim3(kLatent), 0, s, ckv, a.ratio > 1 ? csc : nullptr,
+                         pos, a.ratio, a.rms_eps, a.norm_w, a.rope_freq, a.state_kv, a.state_score, a.comp_kv, pre,
+                         row_of, a.format == CacheFormat::Fp8);
+diff --git a/src/models/deepseek41/kernels/attn_index_window.cuh b/src/models/deepseek41/kernels/attn_index_window.cuh
+--- a/src/models/deepseek41/kernels/attn_index_window.cuh
++++ b/src/models/deepseek41/kernels/attn_index_window.cuh
+@@ -110,6 +110,67 @@
+     gemv_bf16_row_multi<kTok>(w, x, in, out, row, t0, min(kTok, n_tokens - t0), y);
+ }
+ 
++// Paired equal-shape bf16 GEMVs sharing x: blockIdx.y selects matrix 0 or 1.
++__global__ void __launch_bounds__(32 * kGemvWarps)
++gemv_bf16_pair_kernel(const uint16_t* __restrict__ w0, const uint16_t* __restrict__ w1, const float* __restrict__ x,
++                      int n_tokens, int in, int out, float* __restrict__ y0, float* __restrict__ y1) {
++    const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
++    const int row = g / n_tokens;
++    if (row >= out) return;
++    const uint16_t* w = blockIdx.y == 0 ? w0 : w1;
++    float* y = blockIdx.y == 0 ? y0 : y1;
++    gemv_bf16_row_multi<1>(w, x, in, out, row, g - row * n_tokens, 1, y);
++}
++
++// Width-1280 bf16 GEMV (5 uint4 chunks per lane): each warp stages all five weight chunks of one output row once and
++// accumulates up to two tokens in gemv_bf16_row's exact order.
++__global__ void __launch_bounds__(32 * kGemvWarps)
++gemv_bf16_1280_t2_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int n_tokens, int out,
++                         float* __restrict__ y) {
++    constexpr int kIn = 1280;
++    const int lane = threadIdx.x & 31;
++    const int pairs = (n_tokens + 1) >> 1;
++    const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
++    const int row = g / pairs;
++    if (row >= out) return;
++    const int t0 = (g - row * pairs) * 2;
++    const bool has1 = (t0 + 1) < n_tokens;
++    const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * kIn);
++    const float* x0 = x + (size_t) t0 * kIn;
++    const float* x1 = x + (size_t) (has1 ? t0 + 1 : t0) * kIn;
++    uint4 q[5];
++#pragma unroll
++    for (int k = 0; k < 5; ++k) q[k] = wr[lane + 32 * k];
++    float acc0 = 0.f, acc1 = 0.f;
++#pragma unroll
++    for (int k = 0; k < 5; ++k) {
++        const int c = lane + 32 * k;
++        const float4 a0 = *reinterpret_cast<const float4*>(x0 + c * 8);
++        const float4 b0 = *reinterpret_cast<const float4*>(x0 + c * 8 + 4);
++        const uint32_t u[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
++        float wf[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            wf[2 * i] = __uint_as_float(u[i] << 16);
++            wf[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
++        }
++        acc0 += wf[0] * a0.x + wf[1] * a0.y + wf[2] * a0.z + wf[3] * a0.w + wf[4] * b0.x + wf[5] * b0.y +
++                wf[6] * b0.z + wf[7] * b0.w;
++        if (has1) {
++            const float4 a1 = *reinterpret_cast<const float4*>(x1 + c * 8);
++            const float4 b1 = *reinterpret_cast<const float4*>(x1 + c * 8 + 4);
++            acc1 += wf[0] * a1.x + wf[1] * a1.y + wf[2] * a1.z + wf[3] * a1.w + wf[4] * b1.x + wf[5] * b1.y +
++                    wf[6] * b1.z + wf[7] * b1.w;
++        }
++    }
++    const float s0 = warp_sum(acc0);
++    if (lane == 0) y[(size_t) t0 * out + row] = s0;
++    if (has1) {
++        const float s1 = warp_sum(acc1);
++        if (lane == 0) y[(size_t) (t0 + 1) * out + row] = s1;
++    }
++}
++
+ inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }
+ 
+ void check_launch(const char* what) {
+diff --git a/src/models/deepseek41/kernels/attn_mqa.cu b/src/models/deepseek41/kernels/attn_mqa.cu
+--- a/src/models/deepseek41/kernels/attn_mqa.cu
++++ b/src/models/deepseek41/kernels/attn_mqa.cu
+@@ -25,6 +25,8 @@
+ #include "basalt/models/deepseek41/attn_index.hpp"
+ #include "basalt/kernels/mqa_chunk.cuh"
+ #include "basalt/kernels/pdl.hpp"
++#include "basalt/kernels/q8_1_fm.cuh"
++#include "basalt/kernels/native_mmvq.hpp"
+ #include "cache_rows.cuh"
+ #include "mqa_tc.cuh"
+ 
+@@ -230,7 +232,7 @@
+     float acc[8][4];
+     const bool had_keys = mqa_tc_loop<kPacked, kFused>(sm, q_ptr, a.scale, tile_beg, tile_end,
+                                                        kFused ? (a.sinks + head0) : nullptr, acc);
+-    float* out_h0 = kFused ? (a.out + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
++    float* out_h0 = kFused ? (a.out + ((size_t) local_r * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+     float* mlp0 = kFused ? nullptr : (ml + (((size_t) local_r * kAttnHeads + head0) * n_splits + slot) * 2);
+     __half* o0 = kFused ? nullptr : (o_part + (((size_t) local_r * kAttnHeads + head0) * n_splits + slot) * kAttnHeadDim);
+     mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? a.qpos[gr] : 0, a.rope, out_h0, mlp0, (size_t) n_splits * 2, o0,
+@@ -452,9 +454,33 @@
+ 
+ // ---- merge of the chunks with the sink, then the inverse RoPE -------------------------------------------------
+ 
++// Half-warp Q8_1 store matching native_quantize_q8_1 bit for bit: each of 16 consecutive threads holds two consecutive
++// values (2 * l16, 2 * l16 + 1) of a 32-value block; XOR steps 8, 4, 2, 1 across lanes then pair combine reproduce
++// q8_1_store_fm's 32-lane XOR tree (16, 8, 4, 2, 1) in exact order.
++__device__ __forceinline__ void q8_1_store_pair_fm(float v0, float v1, kernels::Q81Fm* __restrict__ y, size_t ib,
++                                                   int l16) {
++    using namespace kernels;
++    float am0 = fm_abs(v0), am1 = fm_abs(v1);
++    float s0 = v0, s1 = v1;
++#pragma unroll
++    for (int o = 8; o > 0; o >>= 1) {
++        am0 = fm_max(am0, __shfl_xor_sync(0xffffffffu, am0, o));
++        am1 = fm_max(am1, __shfl_xor_sync(0xffffffffu, am1, o));
++        s0 = fm_add(s0, __shfl_xor_sync(0xffffffffu, s0, o));
++        s1 = fm_add(s1, __shfl_xor_sync(0xffffffffu, s1, o));
++    }
++    const float amax = fm_max(am0, am1);
++    const float sum = fm_add(s0, s1);
++    const float scale = q8_1_finite(fm_div(amax, 127.0f));
++    const uint16_t pair = (uint16_t) ((uint8_t) q8_1_code_fm(v0, scale, amax) |
++                                      ((uint16_t) (uint8_t) q8_1_code_fm(v1, scale, amax) << 8));
++    reinterpret_cast<uint16_t*>(y[ib].qs)[l16] = pair;
++    if (l16 == 0) y[ib].ds = q8_1_ds(scale, sum);
++}
++
+ __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, const float* ml, int n_chunks,
+                                                         const float* sinks, const int32_t* pos, RopeTable rope,
+-                                                        float* out) {
++                                                        float* out, kernels::Q81Fm* xq_out) {
+     kernels::pdl_wait();
+     kernels::pdl_launch_dependents();
+     const int h = blockIdx.x, t = blockIdx.y;
+@@ -465,13 +491,14 @@
+     float acc0 = o[0].x, acc1 = o[0].y;
+     const int d = 2 * tid;
+     if (d >= kAttnNopeDim) rotate_pair(acc0, acc1, (float) pos[t], rope.step[(d - kAttnNopeDim) / 2], rope.mscale, true);
+-    reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
++    if (out) reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
++    if (xq_out) q8_1_store_pair_fm(acc0, acc1, xq_out, head * (kAttnHeadDim / 32) + tid / 16, tid & 15);
+ }
+ 
+ // Merge of normalized FP16 split-K partials with the sink, then inverse RoPE.
+ __global__ void __launch_bounds__(256) mqa_merge_fp16_kernel(const __half* o_part, const float* ml, int n_chunks,
+                                                              const float* sinks, const int32_t* pos, RopeTable rope,
+-                                                             float* out) {
++                                                             float* out, kernels::Q81Fm* xq_out) {
+     kernels::pdl_wait();
+     kernels::pdl_launch_dependents();
+     const int h = blockIdx.x, t = blockIdx.y;
+@@ -499,7 +526,8 @@
+     acc1 *= inv;
+     const int d = 2 * tid;
+     if (d >= kAttnNopeDim) rotate_pair(acc0, acc1, (float) pos[t], rope.step[(d - kAttnNopeDim) / 2], rope.mscale, true);
+-    reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
++    if (out) reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
++    if (xq_out) q8_1_store_pair_fm(acc0, acc1, xq_out, head * (kAttnHeadDim / 32) + tid / 16, tid & 15);
+ }
+ 
+ void check_launch(const char* what) {
+@@ -589,9 +617,12 @@
+ void launch_tc_single(const MqaArgs& a, int total_tiles, int n_splits, float* workspace, cudaStream_t s) {
+     constexpr int kGroups = kAttnHeads / kTcHeads;
+     if (n_splits == 1) {
+-        kernels::launch_pdl(mqa_tc_kernel<kPacked, true>, dim3(kGroups, a.n_tokens), dim3(kBlockThreads), 0, s, a,
++        MqaArgs one = a;
++        if (!one.out) one.out = workspace;
++        kernels::launch_pdl(mqa_tc_kernel<kPacked, true>, dim3(kGroups, a.n_tokens), dim3(kBlockThreads), 0, s, one,
+                             total_tiles, 1, nullptr, nullptr);
+         check_launch("mqa_tc_fused");
++        if (a.xq_out) kernels::native_quantize_q8_1(one.out, a.xq_out, kAttnHeads * kAttnHeadDim, a.n_tokens, s);
+         return;
+     }
+     __half* o_part = reinterpret_cast<__half*>(workspace);
+@@ -600,7 +631,7 @@
+                         a, total_tiles, n_splits, o_part, ml);
+     check_launch("mqa_tc_partial");
+     kernels::launch_pdl(mqa_merge_fp16_kernel, dim3(kAttnHeads, a.n_tokens), dim3(256), 0, s, o_part, ml, n_splits,
+-                        a.sinks, a.pos, a.rope, a.out);
++                        a.sinks, a.pos, a.rope, a.out, static_cast<kernels::Q81Fm*>(a.xq_out));
+     check_launch("mqa_merge_fp16");
+ }
+ 
+@@ -609,9 +640,17 @@
+                      cudaStream_t s) {
+     constexpr int kGroups = kAttnHeads / kTcHeads;
+     if (n_splits == 1) {
+-        kernels::launch_pdl(mqa_tc_batch_kernel<kPacked, true>, dim3(kGroups, a.n_rows), dim3(kBlockThreads), 0, s, a,
+-                            0, total_tiles, 1, nullptr, nullptr);
+-        check_launch("mqa_tc_fused_batch");
++        MqaBatchArgs one = a;
++        // For Q8-only output reuse at most ws_cap rows, offset global row indices only on input.
++        if (!a.out) one.out = workspace;
++        for (int r0 = 0; r0 < a.n_rows; r0 += (a.out ? a.n_rows : ws_cap)) {
++            const int tr = a.out ? a.n_rows : std::min(ws_cap, a.n_rows - r0);
++            kernels::launch_pdl(mqa_tc_batch_kernel<kPacked, true>, dim3(kGroups, tr), dim3(kBlockThreads), 0, s, one,
++                                r0, total_tiles, 1, nullptr, nullptr);
++            check_launch("mqa_tc_fused_batch");
++            if (a.xq_out) kernels::native_quantize_q8_1(one.out, static_cast<kernels::Q81Fm*>(a.xq_out) +
++                            (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32), kAttnHeads * kAttnHeadDim, tr, s);
++        }
+         return;
+     }
+     const int eff_cap = mqa_tc::mqa_tc_eff_cap(ws_cap, a.n_rows, max_chunks, n_splits);
+@@ -623,7 +662,8 @@
+                             a, r0, total_tiles, n_splits, o_part, ml);
+         check_launch("mqa_tc_partial_batch");
+         kernels::launch_pdl(mqa_merge_fp16_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_splits, a.sinks,
+-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
++                            a.qpos + r0, a.rope, a.out ? a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim : nullptr,
++                            a.xq_out ? static_cast<kernels::Q81Fm*>(a.xq_out) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32) : nullptr);
+         check_launch("mqa_merge_fp16");
+     }
+ }
+@@ -647,7 +687,7 @@
+                             0, s, a, r0, total_tiles, n_splits, o_part, ml);
+         check_launch("mqa_tc_partial_batch_dev");
+         kernels::launch_pdl(mqa_merge_fp16_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_splits, a.sinks,
+-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
++                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim, static_cast<kernels::Q81Fm*>(nullptr));
+         check_launch("mqa_merge_fp16");
+     }
+ }
+@@ -688,7 +728,7 @@
+     else if (w == LatentType::F32 && c == LatentType::F32) launch_partial<RowF32, RowF32>(a, nw, n_chunks, o_part, ml, s);
+     else throw std::invalid_argument("sparse_mqa: latent types");
+     kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, a.n_tokens), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
+-                        a.pos, a.rope, a.out);
++                        a.pos, a.rope, a.out, static_cast<kernels::Q81Fm*>(a.xq_out));
+     check_launch("mqa_merge");
+ }
+ 
+@@ -731,7 +771,8 @@
+         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
+         else throw std::invalid_argument("sparse_mqa_batch: latent types");
+         kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
+-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
++                            a.qpos + r0, a.rope, a.out ? a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim : nullptr,
++                            a.xq_out ? static_cast<kernels::Q81Fm*>(a.xq_out) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32) : nullptr);
+         check_launch("mqa_merge");
+     }
+ }
+@@ -770,7 +811,7 @@
+         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch_dev<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
+         else throw std::invalid_argument("sparse_mqa_batch_dev: latent types");
+         kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
+-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
++                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim, static_cast<kernels::Q81Fm*>(nullptr));
+         check_launch("mqa_merge");
+     }
+ }
+diff --git a/src/models/deepseek41/kernels/attn_mqa_parity.cpp b/src/models/deepseek41/kernels/attn_mqa_parity.cpp
+--- a/src/models/deepseek41/kernels/attn_mqa_parity.cpp
++++ b/src/models/deepseek41/kernels/attn_mqa_parity.cpp
+@@ -2,6 +2,7 @@
+ // 128 window rows and 512 selected rows, with the sink and the inverse RoPE), the packed cache rows bit for bit against
+ // fp32 rows of their values, and the token's independence of the call's width. Prints microbench lines.
+ #include "basalt/core/device_copy.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/models/deepseek41/attn.hpp"
+ #include "basalt/models/deepseek41/attn_index.hpp"
+ #include "test_util.hpp"
+@@ -175,6 +176,19 @@
+     for (float f : got) {
+         if (!std::isfinite(f)) { all_finite = false; break; }
+     }
++
++    // fused Q8_1 merge output must match native_quantize_q8_1(out) byte for byte
++    const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(64 * 512, c.T);
++    Dev<uint8_t> dq8_ref(q8_bytes), dq8_fused(q8_bytes);
++    basalt::kernels::native_quantize_q8_1(dout.p, dq8_ref.p, 64 * 512, c.T, s);
++    {
++        MqaArgs b = a;
++        b.out = nullptr;
++        b.xq_out = dq8_fused.p;
++        sparse_mqa(b, dws.p, s);
++    }
++    dstest::check(cudaStreamSynchronize(s), "q8_out");
++    const bool q8_ok = dq8_ref.down() == dq8_fused.down();
+     if (bench) {
+         const double us = dstest::bench_us([&] { sparse_mqa(a, dws.p, nullptr); });
+         const auto row_bytes = [](LatentType t) {
+@@ -189,7 +203,7 @@
+                 name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO",
+                 tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
+     cudaStreamDestroy(s);
+-    return {e.max_abs, e.rms_rel, all_finite && std::isfinite(e.rms_rel) && same && same_f32};
++    return {e.max_abs, e.rms_rel, all_finite && std::isfinite(e.rms_rel) && same && same_f32 && q8_ok};
+ }
+ 
+ }  // namespace
+diff --git a/src/models/deepseek41/kernels/attn_out.cu b/src/models/deepseek41/kernels/attn_out.cu
+--- a/src/models/deepseek41/kernels/attn_out.cu
++++ b/src/models/deepseek41/kernels/attn_out.cu
+@@ -38,17 +38,15 @@
+ 
+ size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnOutWidth; }
+ 
+-void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+-              float* out, void* stream) {
++void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
++                 float* out, void* stream) {
+     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
+-    // the T x 64 x 512 result is T * 8 contiguous columns of 4096
+-    kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+     // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8 and fast-wide Q8_0
+     bool grouped = true;
+     const int step = (w.wo_a_type == 46 || (w.wo_a_type == 8 && kernels::native_mmvq_fast_wide())) ? n_tokens : kAttnMaxTokens;
+     const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
+     for (int t0 = 0; grouped && t0 < n_tokens; t0 += step)
+-        grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
++        grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) attn_q8 + (size_t) t0 * tile_q8,
+                                oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(step, n_tokens - t0), stream);
+     if (!grouped) {
+         const size_t col_q8 = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
+@@ -56,7 +54,7 @@
+         for (int t = 0; t < n_tokens; ++t) {
+             for (int g = 0; g < kAttnGroups; ++g) {
+                 kernels::native_mmvq(w.wo_a_type, (const char*) w.wo_a + (size_t) g * group_w,
+-                                     (const char*) xq_scratch + (size_t) (t * kAttnGroups + g) * col_q8,
++                                     (const char*) attn_q8 + (size_t) (t * kAttnGroups + g) * col_q8,
+                                      oa_scratch + (size_t) t * kAttnOutWidth + (size_t) g * kAttnOutRank, kAttnGroupIn,
+                                      kAttnOutRank, 1, stream);
+             }
+@@ -66,4 +64,12 @@
+     kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+ }
+ 
++void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
++              float* out, void* stream) {
++    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
++    // the T x 64 x 512 result is T * 8 contiguous columns of 4096
++    kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
++    attn_out_q8(xq_scratch, w, n_tokens, xq_scratch, oa_scratch, out, stream);
++}
++
+ }  // namespace basalt::models::deepseek41
+diff --git a/src/models/deepseek41/kernels/attn_out_parity.cpp b/src/models/deepseek41/kernels/attn_out_parity.cpp
+--- a/src/models/deepseek41/kernels/attn_out_parity.cpp
++++ b/src/models/deepseek41/kernels/attn_out_parity.cpp
+@@ -76,6 +76,22 @@
+     const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+     std::printf("type %d T=%d: bitwise vs native mmvq %s, hash %016llx\n", type, T, same ? "yes" : "NO", (unsigned long long) fnv(got));
+     v.expect(same, "grouped wo_a equals native mmvq bitwise");
++    if (type == 46 && (T == 1 || T == 6)) {
++        // attn_out_q8 with aliased xq_scratch must match attn_out bitwise
++        Dev<float> ob_out1((size_t) T * kAttnEmbd), ob_out2((size_t) T * kAttnEmbd);
++        const size_t ob_blocks = (kAttnGroups * kAttnOutRank) / 128;
++        std::vector<uint8_t> wb((size_t) kAttnEmbd * ob_blocks * 132, 0x38);
++        for (size_t i = 0; i < (size_t) kAttnEmbd * ob_blocks; ++i)
++            for (int s = 0; s < 4; ++s) wb[i * 132 + s] = 120;
++        Dev<uint8_t> dwb(wb.size());
++        dwb.up(wb);
++        AttnOutWeights ow{dw.p, 46, dwb.p, 46};
++        attn_out(da.p, ow, T, xq.p, oa_ref.p, ob_out1.p, g_stream);
++        K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
++        attn_out_q8(xq.p, ow, T, xq.p, oa_new.p, ob_out2.p, g_stream);
++        dstest::check(cudaStreamSynchronize(g_stream), "attn_out_q8");
++        v.expect(ob_out1.down() == ob_out2.down(), "attn_out_q8 equals attn_out bitwise");
++    }
+     // CPU reference on a row subset, unquantised activations
+     double se = 0, sr = 0;
+     std::vector<float> wrow(256);
+diff --git a/src/models/deepseek41/kernels/mqa_tc_helpers.cuh b/src/models/deepseek41/kernels/mqa_tc_helpers.cuh
+--- a/src/models/deepseek41/kernels/mqa_tc_helpers.cuh
++++ b/src/models/deepseek41/kernels/mqa_tc_helpers.cuh
+@@ -20,6 +20,8 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ // SOFTWARE.
+ #pragma once
++
++#include "kernels/cuda/fp4_cvt.cuh"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+@@ -52,20 +54,27 @@
+     return *reinterpret_cast<const uint32_t*>(&h);
+ }
+ 
++__device__ __forceinline__ uint4 e4m3x8_to_h8(uint32_t w0, uint32_t w1, __half2 scale) {
++    uint32_t d0, d1, d2, d3;
++    kernels::e4m3x4_f16x2(w0, d0, d1);
++    kernels::e4m3x4_f16x2(w1, d2, d3);
++    const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&d0), scale);
++    const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&d1), scale);
++    const __half2 v2 = __hmul2(*reinterpret_cast<const __half2*>(&d2), scale);
++    const __half2 v3 = __hmul2(*reinterpret_cast<const __half2*>(&d3), scale);
++    return make_uint4(*reinterpret_cast<const uint32_t*>(&v0), *reinterpret_cast<const uint32_t*>(&v1),
++                      *reinterpret_cast<const uint32_t*>(&v2), *reinterpret_cast<const uint32_t*>(&v3));
++}
++
+ __device__ __forceinline__ uint4 fp4x8_to_h8(uint32_t codes, __half2 scale) {
+-    const uint32_t lo = codes & 0x0f0f0f0fu, hi = (codes >> 4) & 0x0f0f0f0fu;
+-    const uint32_t l = ((lo & 0x07070707u) << 1) | ((lo & 0x08080808u) << 4);
+-    const uint32_t h = ((hi & 0x07070707u) << 1) | ((hi & 0x08080808u) << 4);
+-    const uint32_t a = __byte_perm(l, h, 0x5140), b = __byte_perm(l, h, 0x7362);
+-    const __half2 k16k = __float2half2_rn(16384.0f);
+-    uint32_t out[4];
++    uint32_t d[4];
++    kernels::e2m1x8_f16x2(codes, d);
+ #pragma unroll
+     for (int p = 0; p < 4; ++p) {
+-        const uint32_t bits = __byte_perm(p < 2 ? a : b, 0u, (p & 1) ? 0x3424 : 0x1404);
+-        const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&bits), k16k), scale);
+-        out[p] = *reinterpret_cast<const uint32_t*>(&v);
++        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&d[p]), scale);
++        d[p] = *reinterpret_cast<const uint32_t*>(&v);
+     }
+-    return make_uint4(out[0], out[1], out[2], out[3]);
++    return make_uint4(d[0], d[1], d[2], d[3]);
+ }
+ 
+ }  // namespace basalt::models::deepseek41::mqa_tc
+diff --git a/src/models/deepseek41/kernels/prefill_attn.cu b/src/models/deepseek41/kernels/prefill_attn.cu
+--- a/src/models/deepseek41/kernels/prefill_attn.cu
++++ b/src/models/deepseek41/kernels/prefill_attn.cu
+@@ -23,6 +23,7 @@
+ // SOFTWARE.
+ #include "basalt/models/deepseek41/prefill_attn.hpp"
+ #include "basalt/models/deepseek41/attn_index.hpp"
++#include "basalt/prefill/sm80_e4m3.cuh"
+ #include "cache_rows.cuh"
+ #include "mqa_tc_helpers.cuh"
+ 
+@@ -37,7 +38,15 @@
+ namespace basalt::models::deepseek41 {
+ namespace {
+ 
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
++__device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
++    const unsigned pair = basalt::prefill::sm80_pair(codes);
++    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&pair), scale);
++    return *reinterpret_cast<const uint32_t*>(&h);
++}
++#else
+ using mqa_tc::e4m3x2_to_h2;
++#endif
+ using mqa_tc::fp4x8_to_h8;
+ using mqa_tc::ldsm4;
+ using mqa_tc::ldsm4t;
+diff --git a/src/models/deepseek41/kernels/q_path.cu b/src/models/deepseek41/kernels/q_path.cu
+--- a/src/models/deepseek41/kernels/q_path.cu
++++ b/src/models/deepseek41/kernels/q_path.cu
+@@ -32,29 +32,43 @@
+ namespace basalt::models::deepseek41 {
+ namespace {
+ 
+-// y = x * rsqrt(mean(x^2) + eps) * w, in place, one block per row, and y's q8_1 blocks (n is a multiple of 32: a warp
+-// holds whole blocks).
+-__global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* w, int n, float eps,
+-                                                            kernels::Q81Fm* xq) {
+-    kernels::pdl_wait();
+-    kernels::pdl_launch_dependents();
+-    float* row = x + (size_t) blockIdx.x * n;
++// Stage: y = x * rsqrt(mean(x^2) + eps) * w, in place, one block per row, and y's q8_1 blocks (kAttnQRank = 5 * 256).
++__device__ __forceinline__ void rms_norm_1280_row(float* row, const float* w, float eps, size_t block0,
++                                                  kernels::Q81Fm* __restrict__ xq) {
++    static_assert(kAttnQRank == 5 * 256, "5 elements per thread");
++    const int tid = (int) threadIdx.x;
++    float v[5];
+     float ss = 0.f;
+-    for (int i = threadIdx.x; i < n; i += 256) ss = fmaf(row[i], row[i], ss);
++#pragma unroll
++    for (int k = 0; k < 5; ++k) {
++        const float xk = row[tid + k * 256];
++        v[k] = xk;
++        ss = fmaf(xk, xk, ss);
++    }
+ #pragma unroll
+     for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+     __shared__ float part[8];
+-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
++    if ((tid & 31) == 0) part[tid >> 5] = ss;
+     __syncthreads();
+     float tot = 0.f;
+ #pragma unroll
+     for (int i = 0; i < 8; ++i) tot += part[i];
+-    const float scale = rsqrtf(tot / (float) n + eps);
+-    for (int i = threadIdx.x; i < n; i += 256) {
+-        const float y = row[i] * scale * w[i];
++    const float scale = rsqrtf(tot / (float) kAttnQRank + eps);
++#pragma unroll
++    for (int k = 0; k < 5; ++k) {
++        const int i = tid + k * 256;
++        const float y = v[k] * scale * __ldg(w + i);
+         row[i] = y;
+-        kernels::q8_1_store_fm(y, xq, ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
++        kernels::q8_1_store_fm(y, xq, block0 + (size_t) (i >> 5), tid & 31);
+     }
++}
++
++__global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* __restrict__ w, float eps,
++                                                            kernels::Q81Fm* __restrict__ xq) {
++    kernels::pdl_wait();
++    kernels::pdl_launch_dependents();
++    const size_t row_idx = (size_t) blockIdx.x;
++    rms_norm_1280_row(x + row_idx * kAttnQRank, w, eps, row_idx * (kAttnQRank / 32), xq);
+ }
+ 
+ }  // namespace
+@@ -65,7 +79,7 @@
+     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
+     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
+     kernels::launch_pdl(rms_norm_rows_kernel, dim3(n_tokens), dim3(256), 0, (cudaStream_t) stream, qr, w.q_norm,
+-                        kAttnQRank, w.rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
++                        w.rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
+ }
+ 
+ void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
+diff --git a/src/models/deepseek41/local_timing.hpp b/src/models/deepseek41/local_timing.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/deepseek41/local_timing.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <cstdio>
++#include <algorithm>
++#include <cstdint>
++namespace local_timing {
++inline thread_local int limit = 0;
++inline constexpr int shape=1, leave=2, slope=100;
++
++// The largest row this graph can index, including the entire speculative window.
++// Use a separate graph slot for each bound. Out-of-range requests use the original graph.
++inline int bucket(int64_t pos, int rows) {
++    if (shape==0 || pos<0 || rows<1) return 0;
++    if (shape==1 && pos<=8192-rows) return 1;
++    if ((shape==1 || shape==2) && pos<=65536-rows) return 2;
++    if (shape==3 && pos<=262144-rows) return 3;
++    return 0;
++}
++struct Scope {
++    int prev;
++    explicit Scope(int b):prev(limit) {limit = b==1?8192:b==2?65536:b==3?262144:0;}
++    ~Scope(){ limit=prev; }
++};
++}
+diff --git a/src/models/deepseek41/ops_kernels_attn.cpp b/src/models/deepseek41/ops_kernels_attn.cpp
+--- a/src/models/deepseek41/ops_kernels_attn.cpp
++++ b/src/models/deepseek41/ops_kernels_attn.cpp
+@@ -1,3 +1,4 @@
++#include "local_timing.hpp"
+ // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
+ 
+@@ -459,7 +460,10 @@
+             iba.comp_ik[i] = seg[i]->comp_ik_[ks];
+             iba.seg_row0[i] = row0[i];
+             iba.seg_nr[i] = nr[i];
+-            if (!capturing && seg[i]->staged_pos_ >= 0) {
++            if (capturing && local_timing::limit>0 && n_segs==1) {
++                // Cap only the graph workspace/launch geometry. Device positions mask the actual visible rows.
++                iba.seg_n_comp[i]=std::min(max_n_comp,local_timing::limit/ratio+1);
++            } else if (!capturing && seg[i]->staged_pos_ >= 0) {
+                 const int64_t max_p = seg[i]->staged_pos_ + nr[i] - 1;
+                 iba.seg_n_comp[i] = std::max(1, std::min(max_n_comp, (int) (max_p / ratio) + 1));
+             } else {
+@@ -515,7 +519,7 @@
+         a.sinks = (const float*) sk->ptr;
+         a.pos = dp;
+         a.rope = rope_[kind];
+-        a.out = attn_;
++        a.xq_out = xq_;
+         sparse_mqa(a, mws_, stream);
+     } else {
+         MqaBatchArgs ba;
+@@ -531,7 +535,7 @@
+         ba.sinks = (const float*) sk->ptr;
+         ba.qpos = qpos;
+         ba.rope = rope_[kind];
+-        ba.out = attn_;
++        ba.xq_out = xq_;
+         const int kv_src = ratio ? kv_source(il) : -1;
+         for (int i = 0; i < n_segs; ++i) {
+             ba.seg[i].win = seg[i]->ring_[il];
+@@ -546,7 +550,7 @@
+     }
+ 
+     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
++    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+     m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
+     return true;
+ }
+diff --git a/src/models/deepseek41/pack.cpp b/src/models/deepseek41/pack.cpp
+--- a/src/models/deepseek41/pack.cpp
++++ b/src/models/deepseek41/pack.cpp
+@@ -2,6 +2,8 @@
+ #include "models/deepseek41/pack.hpp"
+ 
+ #include "basalt/model/pack_json.hpp"
++#include "basalt/platform/file.hpp"
++#include "basalt/log.hpp"
+ #include "models/deepseek41/engram_rows.hpp"
+ 
+ #include <climits>
+@@ -320,6 +322,19 @@
+         }
+         e.path = sec->path;
+         e.file_offset = sec->offset;
++        // Local, opt-in sidecar. Its publisher verifies the section SHA-256 before
++        // atomically linking it. Pad the final direct-I/O read to a complete page.
++        const std::string sidecar = path + ".engram";
++        uint64_t side_bytes = 0;
++        if (basalt::platform::file_size(sidecar, side_bytes)) {
++            if (side_bytes != ((sec->bytes + 4095u) & ~uint64_t{4095})) {
++                err = sidecar + ": invalid page-aligned Engram sidecar length";
++                return false;
++            }
++            e.path = sidecar;
++            e.file_offset = 0;
++            basalt::log::info("basalt deepseek41", "external Engram table: %s", sidecar.c_str());
++        }
+         e.rows = rows_j->u64();
+         const uint64_t row_bytes_u = rb_j->u64();
+         const uint64_t row_values_u = rv_j->u64();
+diff --git a/src/models/deepseek41/prefill_plan.hpp b/src/models/deepseek41/prefill_plan.hpp
+--- a/src/models/deepseek41/prefill_plan.hpp
++++ b/src/models/deepseek41/prefill_plan.hpp
+@@ -45,8 +45,12 @@
+ /// resumed only at a read's stop, and one window back from it at most.
+ inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
+ inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
+-/// `held`: the positions read. Forward and the start need nothing behind them.
+-inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
++inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
++/// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
++/// before `whole`, a forward read keeps the first read's window margin.
++inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window) {
++    return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
++}
+ 
+ /// The model sizes the prompt workspaces depend on.
+ struct Dims {
+diff --git a/src/models/deepseek41/prefill_plan_test.cpp b/src/models/deepseek41/prefill_plan_test.cpp
+--- a/src/models/deepseek41/prefill_plan_test.cpp
++++ b/src/models/deepseek41/prefill_plan_test.cpp
+@@ -29,10 +29,15 @@
+         // saves and resumes: at the stop and past it, not inside the part
+         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
+         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
+-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
+-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
++        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
++        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
++        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
+         // forward through the part, and a new sequence, need nothing behind them
+-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
++        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
++        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
++        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
++        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
++        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
+     }
+     Dims d;
+     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
+diff --git a/src/models/deepseek41/session_batch.cpp b/src/models/deepseek41/session_batch.cpp
+--- a/src/models/deepseek41/session_batch.cpp
++++ b/src/models/deepseek41/session_batch.cpp
+@@ -297,7 +297,7 @@
+ // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
+ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter) {
+     const size_t n = (size_t) g_.n_embd;
+-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
++    if (!prefillp::may_decode(pos, whole_from_)) return fail(kSkippedRows);
+     if (pos > 0 && (int64_t) hist_.size() < pos)
+         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+     const int c_end = card0_only ? 1 : nc_;
+diff --git a/src/models/deepseek41/session_decode.cpp b/src/models/deepseek41/session_decode.cpp
+--- a/src/models/deepseek41/session_decode.cpp
++++ b/src/models/deepseek41/session_decode.cpp
+@@ -218,6 +218,7 @@
+     LossyWindow lossy(*this);
+     in_prompt_ = false;
+     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
++    if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+     if (r.row_tokens) {
+         if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
+         std::string err;
+diff --git a/src/models/deepseek41/session_internal.hpp b/src/models/deepseek41/session_internal.hpp
+--- a/src/models/deepseek41/session_internal.hpp
++++ b/src/models/deepseek41/session_internal.hpp
+@@ -230,6 +230,9 @@
+     model::Result kv_back(int64_t positions) override;
+     // session_state.cpp
+     void kv_trim(int64_t positions) override;
++    bool can_resume(int64_t pos, int64_t stop) const override {
++        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
++    }
+     std::string kv_pool_line() const override;
+     uint64_t kv_room_wanted(int64_t) override;
+     void kv_room_take() override;
+@@ -628,7 +631,7 @@
+     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
+     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+     prefillp::RunningGuard running_guard_;
+-    static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
++    static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
+     static constexpr const char* kStoppedState = "deepseek41: a mid-chunk stop left partial GPU state: rewind to a checkpoint or start from position 0";
+     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
+           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
+diff --git a/src/models/deepseek41/session_prompt.cpp b/src/models/deepseek41/session_prompt.cpp
+--- a/src/models/deepseek41/session_prompt.cpp
++++ b/src/models/deepseek41/session_prompt.cpp
+@@ -1,12 +1,13 @@
+ // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
+ #include "models/deepseek41/session_internal.hpp"
++#include <limits>
+ 
+ namespace basalt::models::deepseek41 {
+ 
+ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+     invalidate_dfly_tap();
+     if (!running_guard_.begin_pos(r.pos)) return {model::Status::Error, kStoppedState};
+-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
++    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
+     sync_rewind(r.pos);
+     settle_tier();
+     {
+@@ -266,7 +267,7 @@
+ 
+ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+     if (!running_guard_.begin_pos(pos)) return {model::Status::Error, kStoppedState};
+-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
++    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
+     sync_rewind(pos);
+     settle_tier();
+     std::string err;
+diff --git a/src/models/deepseek41/session_state.cpp b/src/models/deepseek41/session_state.cpp
+--- a/src/models/deepseek41/session_state.cpp
++++ b/src/models/deepseek41/session_state.cpp
+@@ -205,7 +205,7 @@
+     running_guard_.on_trim(keep);
+     if ((int64_t) hist_.size() > keep) {
+         hist_.resize((size_t) keep);
+-        if (keep < whole_from_) whole_from_ = 0;
++        if (keep == 0) whole_from_ = 0;
+         feat_n_ = 0;
+         staged_ = false;
+         last_drawn_.drawn = false;
+diff --git a/src/models/deepseek41/session_step.cpp b/src/models/deepseek41/session_step.cpp
+--- a/src/models/deepseek41/session_step.cpp
++++ b/src/models/deepseek41/session_step.cpp
+@@ -1,3 +1,4 @@
++#include "local_timing.hpp"
+ // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
+ #include "models/deepseek41/session_internal.hpp"
+ 
+@@ -212,7 +213,13 @@
+ 
+ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
+     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
+-    return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
++    // Only layers which produce the compressed index need distinct graphs.
++    const int b = (!in_prompt_ && g_.compress_ratio[(size_t)il] && index_source(il)==il)
++                    ? local_timing::bucket(pos,T) : 0;
++    const size_t stride=(size_t)g_.n_layers * 4 * kMaxWindow;
++    if (head_g_.size() < (b+1)*stride) head_g_.resize((b+1)*stride, nullptr);
++    local_timing::Scope guard(b);
++    return run_graph(head_g_[b*stride + lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
+                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });
+ }
+ 
+@@ -285,7 +292,6 @@
+     } end_on_first{*this};
+     set_card(0);
+     void* st = stream_;
+-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
+     if (pos > 0 && (int64_t) hist_.size() < pos)
+         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+diff --git a/src/prefill/moe_mxfp8.cu b/src/prefill/moe_mxfp8.cu
+--- a/src/prefill/moe_mxfp8.cu
++++ b/src/prefill/moe_mxfp8.cu
+@@ -1,6 +1,6 @@
+ // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
+ #include "basalt/prefill/moe_mxfp8.hpp"
+-#include "basalt/kernels/narrow_lut.hpp"
++#include "basalt/prefill/sm80_e4m3.cuh"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+@@ -68,23 +68,23 @@
+     // sm_86 / sm_90a / sm_100a: compute the raw k32 E4M3 dot product and apply the exact UE8M0 scales in FP32.
+     float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+ #if __CUDA_ARCH__ < 890
+-    // sm_86 lacks FP8 MMA: decode E4M3 -> FP16 via bit-exact LUT and run two k16 FP16 MMAs (zero warp shuffles).
+-    const unsigned a0_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[0] & 0xFFFFu);
+-    const unsigned a0_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[0] >> 16);
+-    const unsigned a1_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[1] & 0xFFFFu);
+-    const unsigned a1_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[1] >> 16);
+-    const unsigned b0_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b0 & 0xFFFFu);
+-    const unsigned b0_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b0 >> 16);
++    // sm_86 lacks FP8 MMA: decode E4M3 -> FP16 via exact paired conversion and run two k16 FP16 MMAs (zero warp shuffles).
++    const unsigned a0_lo = basalt::prefill::sm80_pair(a[0] & 0xFFFFu);
++    const unsigned a0_hi = basalt::prefill::sm80_pair(a[0] >> 16);
++    const unsigned a1_lo = basalt::prefill::sm80_pair(a[1] & 0xFFFFu);
++    const unsigned a1_hi = basalt::prefill::sm80_pair(a[1] >> 16);
++    const unsigned b0_lo = basalt::prefill::sm80_pair(b0 & 0xFFFFu);
++    const unsigned b0_hi = basalt::prefill::sm80_pair(b0 >> 16);
+     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                  : "r"(a0_lo), "r"(a1_lo), "r"(a0_hi), "r"(a1_hi), "r"(b0_lo), "r"(b0_hi));
+-    const unsigned a2_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[2] & 0xFFFFu);
+-    const unsigned a2_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[2] >> 16);
+-    const unsigned a3_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[3] & 0xFFFFu);
+-    const unsigned a3_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[3] >> 16);
+-    const unsigned b1_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b1 & 0xFFFFu);
+-    const unsigned b1_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b1 >> 16);
++    const unsigned a2_lo = basalt::prefill::sm80_pair(a[2] & 0xFFFFu);
++    const unsigned a2_hi = basalt::prefill::sm80_pair(a[2] >> 16);
++    const unsigned a3_lo = basalt::prefill::sm80_pair(a[3] & 0xFFFFu);
++    const unsigned a3_hi = basalt::prefill::sm80_pair(a[3] >> 16);
++    const unsigned b1_lo = basalt::prefill::sm80_pair(b1 & 0xFFFFu);
++    const unsigned b1_hi = basalt::prefill::sm80_pair(b1 >> 16);
+     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+diff --git a/src/program/cli/doctor.cpp b/src/program/cli/doctor.cpp
+--- a/src/program/cli/doctor.cpp
++++ b/src/program/cli/doctor.cpp
+@@ -37,6 +37,7 @@
+ 
+ std::string arch_hint(int build_cc) {
+     switch (build_cc) {
++        case 80: return "an NVIDIA Ampere GPU (SM80)";
+         case 86: return "an NVIDIA Ampere GPU (SM86)";
+         case 90: return "an NVIDIA Hopper GPU (SM90)";
+         case 100: return "an NVIDIA Blackwell datacenter GPU (SM100)";
+diff --git a/src/program/serve/request_prefill.cpp b/src/program/serve/request_prefill.cpp
+--- a/src/program/serve/request_prefill.cpp
++++ b/src/program/serve/request_prefill.cpp
+@@ -73,6 +73,16 @@
+                   ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
+                                   runtime_.o.system_role_token)
+                   : -1;
++
++    // A large single text turn can contain the same source followed by a different question.
++    // Retain a prefix only when there is no system checkpoint. The usual token match still
++    // validates all saved ids, and the original end-of-turn checkpoint remains intact.
++    if (root_at < 0 && cache_on && runtime_.o.prompt_cache >= 2 && runtime_.o.prompt_cache_root > 0 &&
++        read_from == 0 && resume == 0 && !resumed_from0 && turn_end == n && !ppl && runtime_.req_imgs.empty() &&
++        turn_at >= 8192 && turn_at < n) {
++        const int64_t cut = ((turn_at - 128) / 256) * 256;
++        if (cut >= runtime_.o.prompt_cache_root) root_at = cut;
++    }
+     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
+     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
+     // ends where the question begins.
+@@ -97,6 +107,8 @@
+     prompt_parts_begin();
+     for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+         if (to <= at) continue;
++        // Do not land inside a skipped range of the previous partial read.
++        if (to < n - 1 && !runtime_.slot_session(std::max(slot_b, 0)).can_resume(at, to)) continue;
+         const Flow flow = read_to(to);
+         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
+         if (flow != Flow::proceed) return flow;
+diff --git a/src/program/serve/request_restore.cpp b/src/program/serve/request_restore.cpp
+--- a/src/program/serve/request_restore.cpp
++++ b/src/program/serve/request_restore.cpp
+@@ -212,7 +212,8 @@
+     // conversation does not
+     if (!req_no_store && runtime_.o.prompt_cache > 0) respell_prompt();
+     if (!req_no_store && runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
+-        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs, runtime_.live_scope, runtime_.live_ts)) {
++        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs, runtime_.live_scope, runtime_.live_ts) &&
++            runtime_.slot_session(std::max(own_slot, 0)).can_resume((int64_t) runtime_.live.size(), n - 1)) {
+             resume = (int64_t) runtime_.live.size();
+             from_live = true;
+         }
+diff --git a/tests/program/gpu_select_test.cpp b/tests/program/gpu_select_test.cpp
+--- a/tests/program/gpu_select_test.cpp
++++ b/tests/program/gpu_select_test.cpp
+@@ -286,8 +286,17 @@
+         CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
+ #endif
+     }
+-    // A data-centre Ampere card (sm_80): the Ampere option covers the line, not only sm_86
+-    {
++    // In an SM80 build both cards are native. In other builds the A100 is a peer-only target.
++    if (basalt::core::cuda_cc_is_ours(8, 0)) {
++        const std::vector<GpuCard> v = {card(0, "A100", 8, 0, 1935, 80), card(1, "A100", 8, 0, 1935, 80)};
++        CHECK_STR(cards(pick("1,0", v, "peer")), "1,0");
++        CHECK_STR(cards(pick("1", v)), "1");
++        CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
++        CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
++        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
++        const std::vector<GpuCard> older = {v.front(), card(1, "RTX 2080 Ti", 7, 5, 616, 11)};
++        CHECK_STR(pick("1", older).error, "gpu 1: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be sm_80");
++    } else {
+         const std::vector<GpuCard> v = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
+         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
+         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
