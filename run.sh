@@ -42,6 +42,12 @@ args=(serve "$model" --alias deepseek-1214-stq --host 127.0.0.1 --port "$port"
       --gpu 0,1 --gpu-mode split --max-running 1 --kv fp8 --kv-pool full
       --max-context "$context" --spec 8 --draft-experts 128 --diag-drafter-gpu 1
       --ple-io direct --temperature 1.0 --top-p 1.0 --reasoning-effort max)
+# Keep image sources restricted even when a local proxy forwards client requests.
+case ${VISION:-1} in
+  1) args+=(--vision dynamic --image-remote-only);;
+  0) ;;
+  *) echo 'Set VISION to 0 or 1' >&2; exit 2;;
+esac
 case ${PROJECTION:-1} in
   1) edit=$(realpath -e -- "${EDIT_FILE:-$work/abliteration-edit.npz}")
      [[ $(sha256sum < "$edit" | cut -d' ' -f1) == e87d7e146be0a6ef1d380fdc4f2e86f3f0599d5d4113c7ae8de460234b549346 ]] || { echo 'Projection checksum mismatch' >&2; exit 1; }
@@ -57,6 +63,6 @@ fi
 case ${1:-serve} in
     serve) exec "$exe" "${args[@]}";;
     plan) exec "$exe" "${args[@]}" --gpu-plan;;
-    check) echo 'Local files and parameters checked. No GPU work submitted.';;
+    check) echo "Local checks passed (VISION=${VISION:-1}, PROJECTION=${PROJECTION:-1}). No GPU work submitted.";;
     *) echo 'Usage: bash run.sh [check|plan|serve]' >&2; exit 2;;
 esac

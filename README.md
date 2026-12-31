@@ -1,6 +1,6 @@
 # Basalt 双 A100 部署指南
 
-在 Linux 上用两张 A100 80 GB PCIe 运行 **DeepSeek V4.1 Flash 1214 · STQ 3.250 bpw**。这里提供固定版本的 SM80 源码补丁、编译和启动脚本、可选的 NVMe 缓存工具，以及 P2P 测试程序。
+在 Linux 上用两张 A100 80 GB PCIe 运行 **DeepSeek V4.1 Flash 1214 · STQ 3.250 bpw**。默认支持文字与图片输入，收到图片时按需加载视觉编码器。仓库提供固定版本的 SM80 源码补丁、编译和启动脚本、可选的 NVMe 缓存工具，以及 P2P 测试程序。
 
 > **下载约 402 GB 的模型前，请先核对[测试机硬件与复现条件](#测试机硬件与复现条件)。** 本次测试使用 128 GiB 四通道内存、两张各自运行在 PCIe 4.0 ×16 的 A100 80GB，双向 P2P 读写通过。仅凭两张显卡的型号无法判断能否复现。
 
@@ -13,7 +13,8 @@
 | 上下文 | 1,048,576 词元，单并发 |
 | 采样 | temperature 1.0，top_p 1.0，reasoning effort 为 max |
 | DSpark | GPU 1，128 个草稿专家，`--spec 8`，窗口自适应。内置 DSpark 单块最多提议 5 个词元，另有后缀复用 |
-| 投影 | 默认启用。使用 `PROJECTION=0` 可关闭 |
+| [图片输入](#发送图片并验证视觉) | 默认开启，`--vision dynamic --image-remote-only`。可用 `VISION=0` 关闭 |
+| 行为投影 | 默认启用。使用 `PROJECTION=0` 可关闭，与视觉独立 |
 | 服务 | 只绑定 127.0.0.1，默认端口 8080，模型 ID 为 `deepseek-1214-stq` |
 
 ## 测试机硬件与复现条件
@@ -67,7 +68,21 @@ JOBS=8 bash build.sh
 
 脚本核对固定提交压缩包的 SHA-256，依次检查并应用 [SM80 基础补丁](basalt-sm80.patch) 和 [STQ 性能补丁](stq-sm80.patch)，再按上游锁文件配置 Python 环境。只编译 DeepSeek 4.1 目标。可执行文件位于 `$BASALT_WORK/basalt/bin/basalt`。
 
-**从旧版升级时请先换一个空的工作目录**，例如 `export BASALT_WORK="$HOME/.local/share/basalt-dual-a100-stq"`，再执行 `JOBS=8 bash build.sh`。把 `MODEL` 和 `EDIT_FILE` 指向已有文件即可。使用外部缓存时，请在启动前按第 4 节用原 SSD 路径再次执行 `cache.py`，为新安装校验并登记缓存。同一版构建中断且已有源码清单时，可用 `bash build.sh --resume` 复核并继续。切回原目录可使用旧版。
+### 已有部署如何升级
+
+**已用 [99b322b](https://github.com/8gkgcom/basalt-dual-a100/commit/99b322bd96b60e2daa56e6955d40a3a3a2a9b7eb) 编译过 STQ 性能版**，本次只需更新启动脚本并重启服务。沿用原有的 `BASALT_WORK`、`MODEL`、`EDIT_FILE`、缓存和鉴权设置，无需重编译或重新下载模型。在仓库根目录执行以下步骤。如果本地改过启动脚本，请先保留自己的改动再合并。
+
+```bash
+git pull --ff-only
+sha256sum -c SHA256SUMS
+# 确认没有请求后停止旧服务，释放运行锁和显存
+bash run.sh check
+bash run.sh serve
+```
+
+自建服务若直接调用 `basalt serve`，请在原命令追加 `--vision dynamic --image-remote-only` 并重启。生效后按第 3 节发送测试图。关闭视觉可用 `VISION=0 bash run.sh serve`，下次启动不指定该变量即恢复默认。
+
+**更早的版本缺少 STQ 性能补丁**。请换一个空的工作目录，例如 `export BASALT_WORK="$HOME/.local/share/basalt-dual-a100-stq"`，再执行 `JOBS=8 bash build.sh`。把 `MODEL` 和 `EDIT_FILE` 指向已有文件即可。使用外部缓存时，请在启动前按第 4 节用原 SSD 路径再次执行 `cache.py`，为新安装校验并登记缓存。同一版构建中断且已有源码清单时，可用 `bash build.sh --resume` 复核并继续。切回原目录可使用旧版。
 
 ### 新增的推理优化
 
@@ -119,7 +134,7 @@ bash run.sh plan
 bash run.sh serve
 ```
 
-从另一个终端检查本机 API。
+从另一个终端检查本机 API。以下命令按默认端口、未配置密钥的本机服务编写。等待 `/health` 同时显示 `"loaded": true`、`"loading": false` 和 `"images": true`。仅看到 `images` 为真时，模型可能仍在加载。
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
@@ -129,6 +144,46 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 可通过 `PORT` 调整端口，通过 `CONTEXT` 调整上下文，例如 `CONTEXT=524288 bash run.sh serve`。需要鉴权时，令 `API_KEY_FILE` 指向仓库外的本机密钥文件，客户端按上游要求发送授权头。示例按本机访问编写。
+
+### 发送图片并验证视觉
+
+第 2 节指定的模型包已内置 `vision/mmproj`，无需另下视觉权重。`--vision dynamic` 让引擎按需加载编码器，读图时会临时使用显存。它与 `--proj-edit` 使用的行为投影文件相互独立。
+
+默认同时启用 `--image-remote-only`，通过本机反向代理转发的请求也遵守图片来源限制。请让客户端直接发送图像数据。默认不允许服务端读取请求指定的文件路径或抓取 HTTP(S) 图片链接。OpenAI 兼容接口用 `image_url` 传入 Base64 数据 URL，Anthropic 兼容接口用 `image` 内容块和 `source.type=base64`。
+
+下面的示例只用 Python 标准库。在客户端准备一张 PNG 图片，例如写有五位数字的截图。把命令中的 `test.png` 换成图片路径。如果启用了鉴权或修改了端口，请在客户端终端也设置对应的 `API_KEY_FILE` 和 `PORT`。
+
+```bash
+python3 - test.png <<'PY'
+import base64, json, os, sys, urllib.request
+from pathlib import Path
+
+png = Path(sys.argv[1]).read_bytes()
+if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+    raise SystemExit("Please supply a PNG image.")
+url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+content = [
+    {"type": "image_url", "image_url": {"url": url}},
+    {"type": "text", "text": "请读出图片上的文字和数字。"},
+]
+body = {"model": "deepseek-1214-stq", "max_tokens": 512,
+        "messages": [{"role": "user", "content": content}],
+        "chat_template_kwargs": {"enable_thinking": False}}
+headers = {"Content-Type": "application/json"}
+if os.getenv("API_KEY_FILE"):
+    with open(os.environ["API_KEY_FILE"], encoding="utf-8") as f:
+        headers["Authorization"] = "Bearer " + f.readline().strip()
+port = int(os.getenv("PORT", "8080"))
+endpoint = f"http://127.0.0.1:{port}/v1/chat/completions"
+req = urllib.request.Request(endpoint, json.dumps(body).encode(), headers)
+with urllib.request.urlopen(req, timeout=180) as res:
+    print(json.load(res)["choices"][0]["message"]["content"])
+PY
+```
+
+核对返回文字与图片内容是否相符。示例只对本次请求关闭思考，服务默认仍为深入思考。参考部署已通过数字图片和蓝色圆形图片测试。仓库的[编程速度](BENCHMARKS.md)来自纯文本请求，不含图像编码耗时。
+
+如果报错 `this server was started without image input (--vision)`，请先看实际推理后端的 `/health`。当 `images` 为 `false` 时，检查是否设置了 `VISION=0`、进程是否已重启，以及客户端是否仍指向旧实例。如果启动时报 `no vision projector (vision/mmproj)`，请核对 `MODEL` 路径和第 2 节的模型校验值。
 
 ## 4. 可选的 Engram 和双盘缓存
 
