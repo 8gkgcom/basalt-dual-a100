@@ -4,7 +4,7 @@
 
 > **下载约 402 GB 的模型前，请先核对[测试机硬件与复现条件](#测试机硬件与复现条件)。** 本次测试使用 128 GiB 四通道内存、两张各自运行在 PCIe 4.0 ×16 的 A100 80GB，双向 P2P 读写通过。仅凭两张显卡的型号无法判断能否复现。
 
-参考环境下，8 次编程回答的总解码吞吐为 **65.65 t/s**，包括思考和正文。单题最高 72.51 t/s，尚未稳定达到 70 t/s。[实测数据、测试方法和适用范围](BENCHMARKS.md)
+参考部署在默认深入思考下完成 8 次编程回答，**整段解码 80.17 t/s**，单次 74.15–88.70 t/s，隐藏测试通过 8/8。整段包含思考和正文，排除预填充。单独统计可见正文约 127.71 t/s。34,530 词元的首次预填充在专家预取对照中从 22.31 秒缩短至 18.42 秒。[测试方法、选型依据与验证范围](BENCHMARKS.md)
 
 | 项目 | 默认配置 |
 | --- | --- |
@@ -12,7 +12,7 @@
 | 模型精度 | STQ 3.250 bpw，FP8 KV |
 | 上下文 | 1,048,576 词元，单并发 |
 | 采样 | temperature 1.0，top_p 1.0，reasoning effort 为 max |
-| DSpark | GPU 1，128 个草稿专家，`--spec 8`，内置草稿模型的实际验证窗口上限为 6 |
+| DSpark | GPU 1，128 个草稿专家，`--spec 8`，窗口自适应。内置 DSpark 单块最多提议 5 个词元，另有后缀复用 |
 | 投影 | 默认启用。使用 `PROJECTION=0` 可关闭 |
 | 服务 | 只绑定 127.0.0.1，默认端口 8080，模型 ID 为 `deepseek-1214-stq` |
 
@@ -65,7 +65,17 @@ export BASALT_WORK="$HOME/.local/share/basalt-dual-a100"
 JOBS=8 bash build.sh
 ```
 
-脚本下载固定提交，核对压缩包 SHA-256，应用 [SM80 补丁](basalt-sm80.patch)，再按上游锁文件配置 Python 环境。只编译 DeepSeek 4.1 目标。可执行文件位于 `$BASALT_WORK/basalt/bin/basalt`。构建中断后，使用 `bash build.sh --resume` 复核源码并继续。切换版本时给 `BASALT_WORK` 指定新目录，可随时切回原目录。
+脚本核对固定提交压缩包的 SHA-256，依次检查并应用 [SM80 基础补丁](basalt-sm80.patch) 和 [STQ 性能补丁](stq-sm80.patch)，再按上游锁文件配置 Python 环境。只编译 DeepSeek 4.1 目标。可执行文件位于 `$BASALT_WORK/basalt/bin/basalt`。
+
+**从旧版升级时请先换一个空的工作目录**，例如 `export BASALT_WORK="$HOME/.local/share/basalt-dual-a100-stq"`，再执行 `JOBS=8 bash build.sh`。把 `MODEL` 和 `EDIT_FILE` 指向已有文件即可。使用外部缓存时，请在启动前按第 4 节用原 SSD 路径再次执行 `cache.py`，为新安装校验并登记缓存。同一版构建中断且已有源码清单时，可用 `bash build.sh --resume` 复核并继续。切回原目录可使用旧版。
+
+### 新增的推理优化
+
+- **长输入预填充**。在双卡可用时，提前把主存中的部分专家异步传到两张卡，让传输与 Attention 计算重叠。每卡预取区上限 1,792 MiB，实际分配受空闲显存和保留量限制。小于 512 行的批次跳过预取。
+- **STQ 专家解码**。按专家组数和每组最大行数选择两种 SM80 内核。只对支持的形状与量化布局启用，其他情况沿用原分组实现。
+- **MXFP8 转换**。在 SM80 矩阵向量计算中批量转换 E4M3 数据，减少解码时的格式转换开销。模型包和 KV 精度不变。
+
+编译后自动使用这些路径。CPU 与 PCIe 专家调度、DSpark 自适应窗口和采样参数沿用参考配置。
 
 网络受限时，可将 `BASALT_ARCHIVE` 指向同一提交的 codeload 压缩包，将 `BASALT_WHEELS` 指向预先核验的 Python 3.12 wheel 目录。离线模式要求本机已有 Python 3.12，依赖版本来自上游 pyproject.toml。
 
@@ -162,6 +172,19 @@ cmake --build "$BASALT_WORK/build" --parallel 8 --target \
   ds41_proj_edit_test ds41_proj_edit_parity ds41_peer_parity ds41_prefill_attn_parity
 ctest --test-dir "$BASALT_WORK/build" -R '^ds41_(dspark(_cand)?|attn_(mqa|out|index)|q_path|proj_edit|peer|prefill_attn)_parity$|^ds41_proj_edit_test$' --output-on-failure
 ```
+
+### 单卡核对 STQ 专家输出
+
+在仓库根目录执行。该测试使用合成输入和权重，无需加载模型。使用与构建引擎相同的 CUDA 和宿主编译器，示例选择第一张可用 A100。
+
+```bash
+nvcc -ccbin="${CXX:-g++}" -std=c++20 -O3 -arch=sm_80 -DBASALT_CUDA_CC=80 \
+  -I"$BASALT_WORK/basalt/include" test_stq.cu "$BASALT_WORK/build/libkernels.a" \
+  -o "$BASALT_WORK/test_stq"
+CUDA_VISIBLE_DEVICES=0 "$BASALT_WORK/test_stq"
+```
+
+[测试程序](test_stq.cu) 将两种优化内核分别与原分组内核逐位比对，并检查输出均为有限数。成功时显示 `STQ parity OK: 112 shapes, two variants, bitwise identical`。此项检查仅覆盖 STQ 专家计算。
 
 ## 来源和改动范围
 

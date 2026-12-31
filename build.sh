@@ -14,6 +14,7 @@ src="$work/basalt"
 for tool in git sha256sum tar cmake ninja nvcc; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }; done
 if [[ ${1:-} == --resume ]]; then
     cd "$src"
+    grep -qF "$here/stq-sm80.patch" "$work/source.sha256" || { echo 'Use a new BASALT_WORK for this patch version.' >&2; exit 1; }
     sha256sum --check --status "$work/source.sha256" || { echo 'Source or patch changed. Build in a new BASALT_WORK.' >&2; exit 1; }
 elif [[ $# -eq 0 ]]; then
     if [[ -e $src || -e $work/build ]]; then
@@ -31,7 +32,9 @@ elif [[ $# -eq 0 ]]; then
     cd "$src"
     git apply --check "$here/basalt-sm80.patch"
     git apply "$here/basalt-sm80.patch"
-    sha256sum "$here/basalt-sm80.patch" > "$work/source.sha256"
+    git apply --check "$here/stq-sm80.patch"
+    git apply "$here/stq-sm80.patch"
+    sha256sum "$here/basalt-sm80.patch" "$here/stq-sm80.patch" > "$work/source.sha256"
     find cmake src include serve tests -type f -print0 | sort -z | xargs -0 sha256sum >> "$work/source.sha256"
 else
     echo 'Usage: bash build.sh [--resume]' >&2

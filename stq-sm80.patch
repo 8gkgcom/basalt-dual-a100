@@ -1,0 +1,1036 @@
+diff --git a/cmake/core_libs.cmake b/cmake/core_libs.cmake
+--- a/cmake/core_libs.cmake
++++ b/cmake/core_libs.cmake
+@@ -135,6 +135,9 @@
+                         src/kernels/cuda/route_tail_skip.cu
+                         src/kernels/cuda/row_norm.cu
+                         src/kernels/cuda/exl3_kernels.cu
++                        src/kernels/cuda/stq_sm80.cu
++                        src/kernels/cuda/stq_sm80_narrow.cu
++                        src/kernels/cuda/stq_sm80_wide.cu
+                         src/ngram/ple_reader.cpp)
+ # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
+ add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
+diff --git a/src/models/deepseek41/pp_stage.hpp b/src/models/deepseek41/pp_stage.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/deepseek41/pp_stage.hpp
+@@ -0,0 +1,123 @@
++#pragma once
++#include "basalt/core/on_device.hpp"
++#include "basalt/core/expert_tier.hpp"
++#include "models/deepseek41/pack.hpp"
++#include "basalt/log.hpp"
++#include <cuda_runtime.h>
++#include <array>
++#include <algorithm>
++#include <cstdio>
++#include <vector>
++namespace basalt::models::deepseek41::ppstage {
++// Each card stages at most 1792 MiB, subject to the allocator's free-memory floor.
++// This is a placement ratio for eligible RAM copies, not a split of the model.
++struct Config {
++    static constexpr int mib = 1792;
++    static constexpr int peer = 90;
++    static constexpr bool profile = false;
++};
++struct Bank {
++    int dev=-1;
++    cudaStream_t io{};
++    cudaEvent_t ready{},consumed{};
++    uint8_t* base=nullptr;
++    size_t capacity=0;
++    struct Cached {const uint8_t *host=nullptr,*gpu=nullptr;};
++    std::array<Cached,384> entry{};
++    size_t used=0;
++    int count=0;
++    void init(int device,size_t keep,size_t want,bool profile) {
++        if(io || dev>=0)return;
++        dev=device;
++        core::OnDevice on(dev);
++        size_t avail=0,total=0;
++        if(cudaMemGetInfo(&avail,&total)!=cudaSuccess)return;
++        keep=std::max(keep+size_t(384ull<<20),size_t(1024ull<<20));
++        size_t target=std::min(want,avail>keep?avail-keep:0UL);
++        target=target/(64ull<<20)*(64ull<<20);
++        if(profile)log::info("ds41pp","gpu=%d avail=%zu keep=%zu want=%zu",dev,avail>>20,keep>>20,target>>20);
++        if(target<(128u<<20))return;
++        if(cudaStreamCreateWithFlags(&io,cudaStreamNonBlocking)!=cudaSuccess ||
++           cudaEventCreateWithFlags(&ready,cudaEventDisableTiming)!=cudaSuccess ||
++           cudaEventCreateWithFlags(&consumed,cudaEventDisableTiming)!=cudaSuccess){cudaGetLastError();close();return;}
++        const cudaError_t r=cudaMalloc((void**)&base,target);
++        if(r!=cudaSuccess){cudaGetLastError();close();return;}
++        capacity=target;
++    }
++    void close() {
++        if(dev<0)return;
++        core::OnDevice on(dev);
++        if(io)cudaStreamSynchronize(io);
++        if(base)cudaFree(base);
++        if(io)cudaStreamDestroy(io);
++        if(ready)cudaEventDestroy(ready);
++        if(consumed)cudaEventDestroy(consumed);
++        io=nullptr;ready=nullptr;consumed=nullptr;base=nullptr;capacity=0;dev=-1;
++    }
++    ~Bank(){close();}
++    const uint8_t* find(int id,const uint8_t* src)const{
++        if(!src||id<0||id>=384)return nullptr;
++        return entry[id].host==src?entry[id].gpu:nullptr;
++    }
++};
++struct Pair {
++    Config cfg;
++    Bank bank[2];
++    int layer=-1,owner=0;
++    int active=0,peer_hits=0,local_hits=0,ram=0,peer_count=0,peer_ram=0;
++    void close(){for(auto& b:bank)b.close();layer=-1;cfg=Config{};}
++    Bank& main(){return bank[owner];}
++    Bank& peer(){return bank[owner^1];}
++    bool load(int il,int rank,int tl,int rows,core::ExpertTier* tier,const ExpertLayer& el,cudaStream_t st){
++        layer=il;owner=rank;
++        active=peer_hits=local_hits=ram=peer_count=peer_ram=0;
++        for(auto &b:bank){b.entry={};b.used=0;b.count=0;}
++        if(!tier || !bank[0].base || !bank[1].base || rows<512)return true;
++        // The previous layer has joined the peer and consumed all local products on st.
++        // Both DMA streams must pass that fence before reusing the banks.
++        if(cudaEventRecord(main().consumed,st)!=cudaSuccess)return false;
++        struct Copy {int e;const uint8_t* src;size_t bytes;};
++        std::vector<Copy> todo[2];
++        int j=0;
++        for(int e=0;e<384;e++){
++            const auto src=tier->locate(tl,e);
++            if(!src.pinned || src.dev || src.peer)continue;
++            size_t bytes=el.blob_size(e);
++            if(!bytes)continue;
++            int dest=(j+1)*cfg.peer/100!=j*cfg.peer/100;
++            ++j;
++            todo[rank^dest].push_back({e,src.pinned,bytes});
++        }
++        // Smaller prompts have less attention work to overlap.
++        size_t window=std::min<size_t>(cfg.mib,std::max(128,rows/4))<<20;
++        for(int i=0;i<2;i++){
++            auto& b=bank[i];
++            core::OnDevice on(b.dev);
++            if(cudaStreamWaitEvent(b.io,main().consumed,0)!=cudaSuccess)return false;
++            for(const auto& c:todo[i]){
++                size_t span=(c.bytes+255)&~size_t(255);
++                if(b.used+span>std::min(b.capacity,window))break;
++                auto dst=b.base+b.used;
++                if(cudaMemcpyAsync(dst,c.src,c.bytes,cudaMemcpyHostToDevice,b.io)!=cudaSuccess)return false;
++                b.entry[c.e]={c.src,dst};b.used+=span;b.count++;
++            }
++            if(cudaEventRecord(b.ready,b.io)!=cudaSuccess)return false;
++        }
++        return true;
++    }
++    bool wait(cudaStream_t st){
++        for(auto &b:bank)if(b.count && cudaStreamWaitEvent(st,b.ready,0)!=cudaSuccess)return false;
++        return true;
++    }
++    void show(int rows){
++        if(cfg.profile)log::info("ds41pp","layer=%d rows=%d main=%d peer=%d active=%d ram=%d peerCount=%d peerRam=%d localHit=%d peerHit=%d",
++         layer,rows,main().count,peer().count,active,ram,peer_count,peer_ram,local_hits,peer_hits);
++    }
++};
++inline thread_local Pair* current=nullptr;
++struct Scope {
++    Pair* previous;
++    explicit Scope(Pair* pair):previous(current){current=pair;}
++    ~Scope(){current=previous;}
++};
++}
+diff --git a/src/models/deepseek41/prefill.cpp b/src/models/deepseek41/prefill.cpp
+--- a/src/models/deepseek41/prefill.cpp
++++ b/src/models/deepseek41/prefill.cpp
+@@ -24,6 +24,7 @@
+ #include "models/deepseek41/model.hpp"
+ #include "models/deepseek41/ops.hpp"
+ #include "models/deepseek41/prefill_ffn.hpp"
++#include "models/deepseek41/pp_stage.hpp"
+ #include "models/deepseek41/prefill_split.hpp"
+ #include "models/deepseek41/stq_peer_prefill.hpp"
+ #include "basalt/core/expert_tier.hpp"
+@@ -251,6 +252,13 @@
+         std::array<PrefillFfn*, kMaxSplitCards> ffns{};
+         for (int c = 0; c < nc_; ++c) ffns[(size_t) c] = cd_[c].ffn.get();
+         split_shares_.open(m_, nc_, cap_, total_tokens, dev_, peer_mat_, op_, ffns);
++        if(nc_==2 && total_tokens>=1024 && g_.n_expert==384 && split_shares_.stq[0] && split_shares_.stq[1] && dev_[0]!=dev_[1]){
++            for(int i=0;i<2;i++){
++                std::string why;
++                auto* t=op_[i]->expert_tier(why);
++                if(t)early_.bank[i].init(dev_[i],t->free_floor(),size_t(early_.cfg.mib)<<20,early_.cfg.profile);
++            }
++        }
+     }
+ 
+     void close_split_shares() override {
+@@ -259,6 +267,7 @@
+         std::array<PrefillFfn*, kMaxSplitCards> ffns{};
+         for (int c = 0; c < nc_; ++c) ffns[(size_t) c] = cd_[c].ffn.get();
+         split_shares_.close(nc_, ffns);
++        early_.close();
+     }
+ 
+     const std::vector<float>& route_hist(int card = 0) const override {
+@@ -765,6 +774,13 @@
+             if (nc_ > 1 && il > 0 && card != m_.card_of(il - 1)) {
+                 if (!hand_off(card - 1, r0, Ta, pre_prev)) return false;
+             }
++            const bool stage=Tf>=512 && split_shares_.stq[card];
++            ppstage::Scope early_scope(stage ? &early_ : nullptr);
++            if(stage){
++                std::string why;
++                if(!early_.load(il,card,il-m_.tier_lo(card),Tf,op_[card]->expert_tier(why),
++                                m_.pack().experts[(size_t)il],st))return fail("expert read-ahead failed");
++            }
+             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
+             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
+             if (!embd && !stage_ahead(il)) return false;
+@@ -830,6 +846,7 @@
+                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
+                 }
+                 if (cd.ffn) {
++                    if(stage && !early_.wait(st))return fail("expert read-ahead synchronization failed");
+                     cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
+                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+@@ -940,6 +957,7 @@
+     int dev_[kMaxSplitCards] = {};
+     Card cd_[kMaxSplitCards];
+     PrefillSplitShares split_shares_;
++    ppstage::Pair early_;
+     PrefillRepHost rep_host_;
+     std::vector<cudaEvent_t> ev_;
+     cudaEvent_t ev_link_[kMaxSplitCards - 1] = {};  // card c's part, queued to the hand-off (recorded on card c)
+diff --git a/src/models/deepseek41/prefill_ffn_stq.cpp b/src/models/deepseek41/prefill_ffn_stq.cpp
+--- a/src/models/deepseek41/prefill_ffn_stq.cpp
++++ b/src/models/deepseek41/prefill_ffn_stq.cpp
+@@ -1,4 +1,5 @@
+ // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
++#include "models/deepseek41/pp_stage.hpp"
+ #include "models/deepseek41/prefill_ffn_internal.hpp"
+ 
+ namespace basalt::models::deepseek41 {
+@@ -15,6 +16,8 @@
+     StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
+     if (sp && T > sp->max_tokens()) sp = nullptr;
+     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
++    auto* early=is_split_peer?ppstage::current:nullptr;
++    if(early && early->layer!=il)early=nullptr;
+     const bool can_reduce = (sp != nullptr && sp->has_reduce());
+     bool x_pre_staged = false;
+     if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
+@@ -111,6 +114,10 @@
+             }
+         }
+     };
++    if(early){
++        early->active=(int)(res_small.size()+other.size()+peer_list.size()+ram_list.size());
++        for(auto& a:ram_list)early->ram+=a.from_ram;
++    }
+     int64_t peer_pos = 0;
+     const bool use_reduce = (sp != nullptr && can_reduce && unique_tok && peer_list.empty());
+     if (sp && (!ram_list.empty() || !peer_list.empty())) {
+@@ -193,6 +200,23 @@
+         } else {
+             other.insert(other.end(), ram_list.begin(), ram_list.end());
+         }
++    }
++    if(early){
++        for(auto& ae:other)if(ae.src.pinned && !ae.src.dev && !ae.src.peer){
++            if(auto* ptr=early->main().find(ae.e,ae.src.pinned)){
++                ae.src.dev=ptr;
++                early->local_hits++;
++            }
++        }
++        for(auto& ae:peer_list)if(ae.src.pinned && !ae.src.peer && !ae.src.dev){
++            early->peer_ram++;
++            if(auto* ptr=early->peer().find(ae.e,ae.src.pinned)){
++                ae.src.peer=ptr;
++                early->peer_hits++;
++            }
++        }
++        early->peer_count=(int)peer_list.size();
++        early->show(T);
+     }
+     assign_rows(res_small);
+     assign_rows(other);
+diff --git a/include/basalt/kernels/stq_sm80.hpp b/include/basalt/kernels/stq_sm80.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/kernels/stq_sm80.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++#include "basalt/kernels/exl3_kernels.hpp"
++#include <cstdint>
++namespace basalt::kernels {
++struct StqSm80Host {
++ const unsigned long long *ptr;const int *start;const uint32_t *off;
++ const int *gu, *dn;
++};
++struct StqSm80Group {
++ unsigned long long ptr;
++ uint32_t up_off, mult, mask0, mask1;
++ int16_t n,start,end,pad;
++};
++struct StqSm80Pack {
++ StqSm80Group meta[48];
++ int cap, count, narrow;
++ void* hi;void* lo;float* inv;float* out;
++};
++static_assert(sizeof(StqSm80Pack)<2048);
++void stq_sm80_grouped(const StqSm80Host&, int, int64_t,int64_t,const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,const uint32_t*,const uint32_t*,const int32_t*,const Exl3RateBucket*,int,const int32_t*,const Exl3RateBucket*,int,int64_t,const float*,void*,float*,void*,float,int);
++}
+diff --git a/src/kernels/cuda/stq_sm80.cu b/src/kernels/cuda/stq_sm80.cu
+new file mode 100644
+--- /dev/null
++++ b/src/kernels/cuda/stq_sm80.cu
+@@ -0,0 +1,100 @@
++// src/kernels/cuda/stq_sm80.cu - see include/basalt/kernels/exl3_kernels.hpp.
++//
++// The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
++// bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
++// kernels are Basalt's own.
++#include "basalt/kernels/exl3_kernels.hpp"
++#include "basalt/kernels/cpu/exl3_cpu.hpp"
++#include "basalt/kernels/pdl.hpp"
++#include "basalt/log.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <atomic>
++#include <cstdlib>
++
++
++#include "exl3_common.cuh"
++#include "exl3_in_out.cuh"
++#include "exl3_rows.cuh"
++#include "basalt/kernels/stq_sm80.hpp"
++namespace basalt::kernels {
++void packed2(const StqSm80Pack&,bool,cudaStream_t);
++void packed3(const StqSm80Pack&,bool,cudaStream_t);
++
++namespace {
++size_t al256(size_t n){return (n+255)&~(size_t)255;}
++void from_host(const StqSm80Host& h,int mode,bool down, const Exl3RateBucket* buckets,int len,const ActRef& x,float* out,int cap,cudaStream_t s) {
++ StqSm80Pack p{};
++ p.cap=cap;p.hi=x.hi;p.lo=x.lo;p.inv=x.inv;p.out=out;
++ int total=0;
++ for(int i=0;i<len;i++)total+=buckets[i].count;
++ int lo=0,hi=total;
++ for(int i=0;i<len;i++){
++  auto& b=buckets[i];
++  const int n=cpu::stq_pair_n(b.type);
++  const auto& pr=kPairRows[(n-24)/2];
++  for(int j=0;j<b.count;j++){
++   const int g=(down?h.dn:h.gu)[b.off+j];
++   const int first=h.start[g],end=h.start[g+1];
++   auto& bk=p.meta[end-first>4 ? --hi : lo++];
++   bk={h.ptr[g]+(down?h.off[g]:0u),(uint32_t)b.up_off,pr.mult,pr.mask0,pair_mask1_rot3(pr),(int16_t)n,(int16_t)first,(int16_t)end,0};
++  }
++ }
++ p.count=total;p.narrow=lo;
++ switch(mode){
++ case 2:packed2(p,down,s);break;
++ case 3:packed3(p,down,s);break;
++ default:std::abort();
++ }
++}
++}
++void stq_sm80_grouped(const StqSm80Host& host,int mode, int64_t n_embd, int64_t n_ff, const unsigned long long* grp_ptr,
++                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
++                            const int32_t* ent_tok, const uint32_t* grp_vec_off, const uint32_t* grp_down_off,
++                            const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
++                            const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
++                            int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
++                            float swiglu_limit, int max_group_rows) {
++    if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
++    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
++        basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
++                           (long long) n_embd, (long long) n_ff, (long long) cap_entries);
++        std::exit(1);
++    }
++    cudaStream_t s = (cudaStream_t) stream;
++    const int ne = (int) n_embd, nf = (int) n_ff;
++    const size_t c = (size_t) cap_entries, f = sizeof(float);
++    uint8_t* p = (uint8_t*) scratch;
++    auto split = [&](size_t rows, int n) {
++        ActRef r;
++        r.hi = (__half*) p;
++        p += al256(rows * (size_t) n * sizeof(__half));
++        r.lo = (__half*) p;
++        p += al256(rows * (size_t) n * sizeof(__half));
++        r.inv = (float*) p;
++        p += al256(rows * (size_t) (n / kHad) * f);
++        return r;
++    };
++    const ActRef xa = split(2 * c, ne);
++    float* gu = (float*) p;
++    p += al256(2 * c * (size_t) nf * f);
++    const ActRef ha = split(c, nf);
++    float* dn = (float*) p;
++    const unsigned ce = (unsigned) cap_entries;
++
++    exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
++                                                                         0, grp_vec_off, ne, nf, (long long) cap_entries);
++    PdlScope pdl(true);
++    from_host(host,mode,false,gu_buckets,n_gu_buckets,xa,gu,ce,s);
++    launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
++               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
++    from_host(host,mode,true,d_buckets,n_d_buckets,ha,dn,ce,s);
++    launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
++               (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf);
++    check("exl3_expert_grouped_v8");
++}
++
++
++}
+diff --git a/src/kernels/cuda/stq_sm80_pair.cuh b/src/kernels/cuda/stq_sm80_pair.cuh
+new file mode 100644
+--- /dev/null
++++ b/src/kernels/cuda/stq_sm80_pair.cuh
+@@ -0,0 +1,501 @@
++#include "basalt/kernels/stq_sm80.hpp"
++// src/kernels/cuda/stq_sm80_pair.cuh - fused band-pair cp.async.cg multi-rate PAIR1 kernel for exl3_kernels.cu.
++// Processes contiguous even/odd band pairs (2k, 2k+1) in one block, streams 16-byte chunks into warp-private SMEM
++// with a 2-stage cp.async.cg pipeline, reuses transformed activations 2x across both bands, and stays zero-spill
++// (STACK:0) across both NARROW (nc <= 4) and 1-pass WIDE (nc = 5..8) paths.
++#pragma once
++
++#include "exl3_rows.cuh"
++
++#include "basalt/kernels/pdl.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace basalt::kernels {
++namespace {
++
++__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
++    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
++#else
++    *(uint4*) smem_ptr = __ldg((const uint4*) glob_ptr);
++#endif
++}
++
++__device__ __forceinline__ void cp_async_commit() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    asm volatile("cp.async.commit_group;\n" ::: "memory");
++#endif
++}
++
++template<int N_WAIT>
++__device__ __forceinline__ void cp_async_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
++#endif
++}
++
++// Block-uniform + lane-private PAIR1 window parameters computed once per group (prevents LICM from hoisting
++// 12 separate FastPairLaneWin tables out of the switch and spilling ~176 B to local stack).
++struct SharedPairWin {
++    int idx[4];
++    int sh[2];
++    uint32_t d[3];
++    __device__ __forceinline__ SharedPairWin(int lane, int n) {
++        const int W = n >> 1;
++        const int e0 = pair_step_end(n, 8 * lane - 1);
++        const int e1 = pair_step_end(n, 1), e3 = pair_step_end(n, 3);
++        const int e5 = pair_step_end(n, 5), e7 = pair_step_end(n, 7);
++        if (n <= 42) {
++            const int e = e0 + e7;
++            const int hi = (e - 1) >> 5;
++            idx[0] = hi;
++            idx[1] = hi == 0 ? W - 1 : hi - 1;
++            idx[2] = 0;
++            idx[3] = 0;
++            sh[0] = ((hi + 1) << 5) - e;
++            sh[1] = 0;
++            d[0] = (uint32_t) (e7 - e1);
++            d[1] = (uint32_t) (e7 - e3);
++            d[2] = (uint32_t) (e7 - e5);
++        } else {
++            const int ea = e0 + e3, eb = e0 + e7;
++            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
++            idx[0] = hi0;
++            idx[1] = hi0 == 0 ? W - 1 : hi0 - 1;
++            idx[2] = hi1;
++            idx[3] = hi1 == 0 ? W - 1 : hi1 - 1;
++            sh[0] = ((hi0 + 1) << 5) - ea;
++            sh[1] = ((hi1 + 1) << 5) - eb;
++            d[0] = (uint32_t) (e3 - e1);
++            d[1] = (uint32_t) (e7 - e5);
++            d[2] = 0;
++        }
++    }
++    static __device__ __forceinline__ uint32_t ext16(uint32_t v, int o) {
++        if (o == 0) return v & 0xffffu;
++        if (o == 8) return __byte_perm(v, 0u, 0x4421);
++        if (o == 16) return v >> 16;
++        return (v >> o) & 0xffffu;
++    }
++    template<int N>
++    __device__ __forceinline__ void states_static(const uint32_t (&w)[LaneWin<0, N>::NW], uint32_t (&st)[8]) const {
++        if constexpr (LaneWin<0, N>::kind == 1) {
++            const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
++#pragma unroll
++            for (int i = 1; i < 8; i += 2) st[i] = ext16(v, pair_step_end(N, 7) - pair_step_end(N, i));
++        } else {
++#pragma unroll
++            for (int g = 0; g < 2; ++g) {
++                const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
++                st[4 * g + 1] = ext16(v, pair_step_end(N, 4 * g + 3) - pair_step_end(N, 4 * g + 1));
++                st[4 * g + 3] = v & 0xffffu;
++            }
++        }
++    }
++    template<int KIND>
++    __device__ __forceinline__ void frag_dyn(const uint32_t (&w)[KIND == 1 ? 2 : 4], uint32_t mult, uint32_t mask0,
++                                             uint32_t mask1, uint32_t (&a)[4]) const {
++        if constexpr (KIND == 1) {
++            const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
++            a[0] = pair_bits_rot3(bfe16(v, d[0]), mult, mask0, mask1);
++            a[1] = pair_bits_rot3(bfe16(v, d[2]), mult, mask0, mask1);
++            a[2] = pair_bits_rot3(bfe16(v, d[1]), mult, mask0, mask1);
++            a[3] = pair_bits_rot3(v & 0xffffu, mult, mask0, mask1);
++        } else {
++            const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
++            const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
++            a[0] = pair_bits_rot3(bfe16(v0, d[0]), mult, mask0, mask1);
++            a[1] = pair_bits_rot3(bfe16(v1, d[1]), mult, mask0, mask1);
++            a[2] = pair_bits_rot3(v0 & 0xffffu, mult, mask0, mask1);
++            a[3] = pair_bits_rot3(v1 & 0xffffu, mult, mask0, mask1);
++        }
++    }
++};
++
++// 2-stage cp.async.cg band-pair inner loop (NARROW: nc <= 4, compile-time rate N).
++template<int N>
++__device__ __forceinline__ void band_pair_cpasync_narrow_static(
++    const uint32_t* __restrict__ pair_tiles, const SharedPairWin& lw, int b0, int b1,
++    const uint2* __restrict__ xh, const float* __restrict__ inv0, const float* __restrict__ inv1,
++    uint32_t (*wsmem)[256], int lane, bool preloaded_stage0, float (&rh0)[4], float (&rh1)[4]) {
++    constexpr int W = N >> 1;
++    constexpr int NW = LaneWin<0, N>::NW;
++
++    if (b0 < b1) {
++        auto issue_half = [&](int stage, int hidx) {
++            const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) N);
++            uint4* dst4 = (uint4*) wsmem[stage];
++            if (lane < N) cp_async_cg_16(dst4 + lane, src4 + lane);
++            if constexpr (N > 32) {
++                if (lane + 32 < N) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
++            }
++            cp_async_commit();
++        };
++        if (!preloaded_stage0) issue_half(0, 2 * b0);
++        int stage = 0;
++#pragma unroll 1
++        for (int b = b0; b < b1; ++b) {
++            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
++            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll 1
++            for (int half = 0; half < 2; ++half) {
++                const bool has_next = (half == 0) || (b + 1 < b1);
++                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
++                uint2 h[4];
++#pragma unroll
++                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
++                if (has_next) cp_async_wait<1>();
++                else cp_async_wait<0>();
++                __syncwarp();
++                const uint32_t* cur = wsmem[stage];
++#pragma unroll
++                for (int i = 0; i < 4; ++i) {
++                    const uint32_t* t0 = cur + i * N;
++                    const uint32_t* t1 = t0 + W;
++                    uint32_t w0[NW], st[8], a[4];
++#pragma unroll
++                    for (int j = 0; j < NW; ++j) w0[j] = t0[lw.idx[j]];
++                    lw.states_static<N>(w0, st);
++                    tile_frag<0, N>(st, a);
++                    mma16816(dh0, a, h[i].x, h[i].y);
++#pragma unroll
++                    for (int j = 0; j < NW; ++j) w0[j] = t1[lw.idx[j]];
++                    lw.states_static<N>(w0, st);
++                    tile_frag<0, N>(st, a);
++                    mma16816(dh1, a, h[i].x, h[i].y);
++                }
++                __syncwarp();
++                stage ^= 1;
++            }
++            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                rh0[j] = fmaf(dh0[j], j & 1 ? s1 : s0, rh0[j]);
++                rh1[j] = fmaf(dh1[j], j & 1 ? s1 : s0, rh1[j]);
++            }
++        }
++    }
++}
++
++// 2-stage cp.async.cg band-pair inner loop (NARROW: nc <= 4, dynamic rate N for non-specialized rates).
++template<int KIND>
++__device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
++    const uint32_t* __restrict__ pair_tiles, int n, uint32_t mult, uint32_t mask0, uint32_t mask1,
++    const SharedPairWin& lw, int b0, int b1, const uint2* __restrict__ xh, const float* __restrict__ inv0,
++    const float* __restrict__ inv1, uint32_t (*wsmem)[256], int lane, bool preloaded_stage0,
++    float (&rh0)[4], float (&rh1)[4]) {
++    constexpr int NW = KIND == 1 ? 2 : 4;
++    const int W = n >> 1;
++
++    if (b0 < b1) {
++        auto issue_half = [&](int stage, int hidx) {
++            const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
++            uint4* dst4 = (uint4*) wsmem[stage];
++            if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
++            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
++            cp_async_commit();
++        };
++        if (!preloaded_stage0) issue_half(0, 2 * b0);
++        int stage = 0;
++#pragma unroll 1
++        for (int b = b0; b < b1; ++b) {
++            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
++            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll 1
++            for (int half = 0; half < 2; ++half) {
++                const bool has_next = (half == 0) || (b + 1 < b1);
++                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
++                if (has_next) cp_async_wait<1>();
++                else cp_async_wait<0>();
++                __syncwarp();
++                const uint32_t* cur = wsmem[stage];
++#if defined(STQ_WIDE)
++#pragma unroll 4
++#else
++#pragma unroll 2
++#endif
++                for (int i = 0; i < 4; ++i) {
++                    const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
++                    const uint32_t* t0 = cur + i * n;
++                    const uint32_t* t1 = t0 + W;
++                    uint32_t w0[NW], a[4];
++#pragma unroll
++                    for (int j = 0; j < NW; ++j) w0[j] = t0[lw.idx[j]];
++                    lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
++                    mma16816(dh0, a, hv.x, hv.y);
++#pragma unroll
++                    for (int j = 0; j < NW; ++j) w0[j] = t1[lw.idx[j]];
++                    lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
++                    mma16816(dh1, a, hv.x, hv.y);
++                }
++                __syncwarp();
++                stage ^= 1;
++            }
++            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                rh0[j] = fmaf(dh0[j], j & 1 ? s1 : s0, rh0[j]);
++                rh1[j] = fmaf(dh1[j], j & 1 ? s1 : s0, rh1[j]);
++            }
++        }
++    }
++}
++
++// 2-stage cp.async.cg band-pair inner loop (WIDE: nc = 5..8, 1-pass for all PAIR1 rates).
++// Stashes band-1 running sums rh1/rl1 in part0/part1 (8 floats/lane, bank-conflict-free) across b iterations
++// so live register count stays strictly STACK:0 with zero extra shared memory.
++template<int KIND>
++__device__ __forceinline__ void band_pair_cpasync_wide_dyn(
++    const uint32_t* __restrict__ pair_tiles, int n, uint32_t mult, uint32_t mask0, uint32_t mask1,
++    const SharedPairWin& lw, int b0, int b1, const ActRef& x, size_t row0, int nc, int n_in,
++    float (*part0)[16], float (*part1)[16], uint32_t (*wsmem)[256], int lane, bool preloaded_stage0) {
++    constexpr int NW = KIND == 1 ? 2 : 4;
++    const int W = n >> 1;
++    const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
++    const int eb = gid, ec0 = 2 * tig, ec1 = ec0 + 1;
++    const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
++    const uint2* __restrict__ xh = (const uint2*) (x.hi + xrow) + tig;
++    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
++    const size_t inv_off0 = (row0 + min(ec0, nc - 1)) * (size_t) nb;
++    const size_t inv_off1 = (row0 + min(ec1, nc - 1)) * (size_t) nb;
++
++    float run0[4] = {0.f, 0.f, 0.f, 0.f};
++    float run1[4] = {0.f, 0.f, 0.f, 0.f};
++
++    if (b0 < b1) {
++        float rh0[4] = {0.f, 0.f, 0.f, 0.f};
++        float rl0[4] = {0.f, 0.f, 0.f, 0.f};
++        float* p0 = &part0[0][0];
++        float* p1 = &part1[0][0];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            p0[j * 32 + lane] = 0.f;
++            p1[j * 32 + lane] = 0.f;
++        }
++        auto issue_half = [&](int stage, int hidx) {
++            const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
++            uint4* dst4 = (uint4*) wsmem[stage];
++            if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
++            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
++            cp_async_commit();
++        };
++        if (!preloaded_stage0) issue_half(0, 2 * b0);
++        int stage = 0;
++#pragma unroll 1
++        for (int b = b0; b < b1; ++b) {
++            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
++            float dl0[4] = {0.f, 0.f, 0.f, 0.f};
++            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
++            float dl1[4] = {0.f, 0.f, 0.f, 0.f};
++#pragma unroll 1
++            for (int half = 0; half < 2; ++half) {
++                const bool has_next = (half == 0) || (b + 1 < b1);
++                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
++                if (has_next) cp_async_wait<1>();
++                else cp_async_wait<0>();
++                __syncwarp();
++                const uint32_t* cur = wsmem[stage];
++#if defined(STQ_WIDE)
++#pragma unroll 4
++#else
++#pragma unroll 2
++#endif
++                for (int i = 0; i < 4; ++i) {
++                    const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
++                    const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
++                    const uint32_t* t0 = cur + i * n;
++                    const uint32_t* t1 = t0 + W;
++                    uint32_t w0[NW], a[4];
++#pragma unroll
++                    for (int j = 0; j < NW; ++j) w0[j] = t0[lw.idx[j]];
++                    lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
++                    mma16816(dh0, a, hv.x, hv.y);
++                    mma16816(dl0, a, lv.x, lv.y);
++#pragma unroll
++                    for (int j = 0; j < NW; ++j) w0[j] = t1[lw.idx[j]];
++                    lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
++                    mma16816(dh1, a, hv.x, hv.y);
++                    mma16816(dl1, a, lv.x, lv.y);
++                }
++                __syncwarp();
++                stage ^= 1;
++            }
++            const float s0 = __ldg(x.inv + inv_off0 + b), s1 = __ldg(x.inv + inv_off1 + b);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float sc = j & 1 ? s1 : s0;
++                rh0[j] = fmaf(dh0[j], sc, rh0[j]);
++                rl0[j] = fmaf(dl0[j], sc, rl0[j]);
++                p0[j * 32 + lane] = fmaf(dh1[j], sc, p0[j * 32 + lane]);
++                p1[j * 32 + lane] = fmaf(dl1[j], sc, p1[j * 32 + lane]);
++            }
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            run0[j] = rh0[j] + rl0[j];
++            run1[j] = p0[j * 32 + lane] + p1[j * 32 + lane];
++        }
++        __syncwarp();
++    }
++    if (ec0 < nc) {
++        part0[ec0][gid] = run0[0]; part0[ec0][gid + 8] = run0[2];
++        part1[ec0][gid] = run1[0]; part1[ec0][gid + 8] = run1[2];
++    }
++    if (ec1 < nc) {
++        part0[ec1][gid] = run0[1]; part0[ec1][gid + 8] = run0[3];
++        part1[ec1][gid] = run1[1]; part1[ec1][gid + 8] = run1[3];
++    }
++}
++
++// Band-pair multi-rate NARROW kernel (nc <= 4): compile-time shifts & masks for core PAIR1 rates (with dynamic
++// cp.async fallback covering all 21 PAIR1 rates), 2-stage cp.async.cg into warp-private SMEM aliased with the
++// warp's post-loop reduction slice (`NarrowWarpSmem`), 2x activation reuse, and strictly zero register spills
++// (`STACK:0` on both sm_86 and sm_120 across all NWARP). Splitting WIDE (nc = 5..8) into its own kernel and
++// sharing `SharedPairWin` + activation pointers across the rate switch eliminates all LDL/STL spills inside the
++// hot HMMA loops and shrinks NWARP=6 SMEM from 18 KiB to 12 KiB (50% occupancy).
++template<int NWARP>
++__global__ void __launch_bounds__(32 * NWARP, STQ_MIN_BLOCKS)
++exl3_pair_bands_v8_narrow_kernel(StqSm80Pack a) {
++    union NarrowWarpSmem {
++        uint32_t wsmem[2][256];   // 2048 B: 2-stage cp.async buffer used only inside the b-loop
++        float part[2][4][16];     //  512 B: nc <= 4 reduction buffer written only after the b-loop
++    };
++    alignas(16) __shared__ NarrowWarpSmem ws[NWARP];
++
++    constexpr int IN=NWARP==4 ? 5120 : 2304;
++    constexpr int OUT=NWARP==4 ? 2304 : 5120;
++    constexpr int pbands=OUT/32, nb=IN/kHad;
++    const int m=blockIdx.x/pbands, pb=blockIdx.x%pbands;
++    const int gi=blockIdx.y+0;
++    const StqSm80Group& bk=a.meta[gi];
++    const int n=bk.n;
++    const int warp=threadIdx.x>>5, lane=threadIdx.x&31;
++    const int b0=warp*(nb/NWARP), b1=b0+(nb/NWARP);
++    const uint32_t* tiles=(const uint32_t*)(bk.ptr+(size_t)m*bk.up_off)+(size_t)pb*(IN/16)*n;
++    const uint4* src4=(const uint4*)(tiles+(8*b0)*n);
++    auto* dst4=(uint4*)ws[warp].wsmem;
++    if(lane<n)cp_async_cg_16(dst4+lane,src4+lane);
++    if(lane+32<n)cp_async_cg_16(dst4+lane+32,src4+lane+32);
++    cp_async_commit();
++    const int gid=lane>>2, tig=lane&3,eb=gid&3,ec0=(2*tig)&3,ec1=ec0+1;
++    const int e=bk.start, nc=bk.end-e;
++    const ActRef xm{(__half*)a.hi+(size_t)m*a.cap*IN,(__half*)a.lo+(size_t)m*a.cap*IN,a.inv+(size_t)m*a.cap*nb};
++    float* om=a.out+(size_t)m*a.cap*OUT;
++    const SharedPairWin lw(lane,n);
++    constexpr bool pre=true;
++            const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) IN;
++            const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? xm.lo : xm.hi) + xrow) + tig;
++            const float* __restrict__ inv0 = xm.inv + ((size_t) e + min(ec0, nc - 1)) * (size_t) nb;
++            const float* __restrict__ inv1 = xm.inv + ((size_t) e + min(ec1, nc - 1)) * (size_t) nb;
++            float rh0[4] = {0.f, 0.f, 0.f, 0.f};
++            float rh1[4] = {0.f, 0.f, 0.f, 0.f};
++            switch (n) {
++                case 24: band_pair_cpasync_narrow_static<24>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 26: band_pair_cpasync_narrow_static<26>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 28: band_pair_cpasync_narrow_static<28>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 30: band_pair_cpasync_narrow_static<30>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 32: band_pair_cpasync_narrow_static<32>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 34: band_pair_cpasync_narrow_static<34>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 36: band_pair_cpasync_narrow_static<36>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 38: band_pair_cpasync_narrow_static<38>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 40: band_pair_cpasync_narrow_static<40>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 42: band_pair_cpasync_narrow_static<42>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 44: band_pair_cpasync_narrow_static<44>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 46: band_pair_cpasync_narrow_static<46>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 48: band_pair_cpasync_narrow_static<48>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 50: band_pair_cpasync_narrow_static<50>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 52: band_pair_cpasync_narrow_static<52>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 54: band_pair_cpasync_narrow_static<54>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 56: band_pair_cpasync_narrow_static<56>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 58: band_pair_cpasync_narrow_static<58>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 60: band_pair_cpasync_narrow_static<60>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 62: band_pair_cpasync_narrow_static<62>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++                case 64: band_pair_cpasync_narrow_static<64>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
++
++                default:
++                    if (n <= 42) band_pair_cpasync_narrow_dyn<1>(tiles, n, bk.mult, bk.mask0, bk.mask1, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1);
++                    else band_pair_cpasync_narrow_dyn<2>(tiles, n, bk.mult, bk.mask0, bk.mask1, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1);
++                    break;
++            }
++            float run0[4], run1[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                run0[j] = rh0[j] + __shfl_xor_sync(0xffffffffu, rh0[j], 2);
++                run1[j] = rh1[j] + __shfl_xor_sync(0xffffffffu, rh1[j], 2);
++            }
++            if (tig < 2) {
++                if (ec0 < nc) {
++                    ws[warp].part[0][ec0][gid] = run0[0]; ws[warp].part[0][ec0][gid + 8] = run0[2];
++                    ws[warp].part[1][ec0][gid] = run1[0]; ws[warp].part[1][ec0][gid + 8] = run1[2];
++                }
++                if (ec1 < nc) {
++                    ws[warp].part[0][ec1][gid] = run0[1]; ws[warp].part[0][ec1][gid + 8] = run0[3];
++                    ws[warp].part[1][ec1][gid] = run1[1]; ws[warp].part[1][ec1][gid + 8] = run1[3];
++                }
++            }
++            __syncthreads();
++            for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
++                const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
++                float v = ws[0].part[s2][c][o16];
++#pragma unroll
++                for (int w = 1; w < NWARP; ++w) v += ws[w].part[s2][c][o16];
++                om[(size_t) (e + c) * OUT + 32 * pb + o] = v;
++            }
++}
++// Band-pair multi-rate WIDE kernel (nc = 5..8, 1-pass for all 21 PAIR1 rates): dedicated instantiation so WIDE
++// accumulators stay zero-spill (STACK:0) without inflating register pressure in the hot NARROW kernel.
++template<int NWARP>
++__global__ void __launch_bounds__(32 * NWARP, NWARP==4 ? 3 : 2)
++exl3_pair_bands_v8_wide_kernel(StqSm80Pack a) {
++    __shared__ float part[2][NWARP][8][16];
++    alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];
++
++    constexpr int IN=NWARP==4 ? 5120 : 2304;
++    constexpr int OUT=NWARP==4 ? 2304 : 5120;
++    constexpr int pbands=OUT/32, nb=IN/kHad;
++    const int m=blockIdx.x/pbands, pb=blockIdx.x%pbands;
++    const int gi=blockIdx.y+a.narrow;
++    const StqSm80Group& bk=a.meta[gi];
++    const int n=bk.n;
++    const int warp=threadIdx.x>>5, lane=threadIdx.x&31;
++    const int b0=warp*(nb/NWARP), b1=b0+(nb/NWARP);
++    const uint32_t* tiles=(const uint32_t*)(bk.ptr+(size_t)m*bk.up_off)+(size_t)pb*(IN/16)*n;
++    const uint4* src4=(const uint4*)(tiles+(8*b0)*n);
++    auto* dst4=(uint4*)wsmem[warp];
++    if(lane<n)cp_async_cg_16(dst4+lane,src4+lane);
++    if(lane+32<n)cp_async_cg_16(dst4+lane+32,src4+lane+32);
++    cp_async_commit();
++    const int e=bk.start, nc=bk.end-e;
++    const ActRef xm{(__half*)a.hi+(size_t)m*a.cap*IN,(__half*)a.lo+(size_t)m*a.cap*IN,a.inv+(size_t)m*a.cap*nb};
++    float* om=a.out+(size_t)m*a.cap*OUT;
++    const SharedPairWin lw(lane,n);
++    constexpr bool pre=true;
++            if (n <= 42) band_pair_cpasync_wide_dyn<1>(tiles, n, bk.mult, bk.mask0, bk.mask1, lw, b0, b1, xm, (size_t) e, nc, IN, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
++            else band_pair_cpasync_wide_dyn<2>(tiles, n, bk.mult, bk.mask0, bk.mask1, lw, b0, b1, xm, (size_t) e, nc, IN, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
++            __syncthreads();
++            for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
++                const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
++                float v = part[s2][0][c][o16];
++#pragma unroll
++                for (int w = 1; w < NWARP; ++w) v += part[s2][w][c][o16];
++                om[(size_t) (e + c) * OUT + 32 * pb + o] = v;
++            }
++}
++}
++}
++
++namespace basalt::kernels {
++template<int NW> void STQ_LAUNCH(const StqSm80Pack& a,int px,cudaStream_t s){
++ if(a.narrow)exl3_pair_bands_v8_narrow_kernel<NW><<<dim3(px,a.narrow),32*NW,0,s>>>(a);
++ if(a.count>a.narrow)exl3_pair_bands_v8_wide_kernel<NW><<<dim3(px,a.count-a.narrow),32*NW,0,s>>>(a);
++}
++void STQ_DISPATCH(const StqSm80Pack& a,bool down,cudaStream_t s){
++ if(!down)STQ_LAUNCH<4>(a,144,s);else STQ_LAUNCH<6>(a,160,s);
++}
++}
+diff --git a/src/kernels/cuda/stq_sm80_narrow.cu b/src/kernels/cuda/stq_sm80_narrow.cu
+new file mode 100644
+--- /dev/null
++++ b/src/kernels/cuda/stq_sm80_narrow.cu
+@@ -0,0 +1,4 @@
++#define STQ_MIN_BLOCKS (NWARP == 4 ? 5 : 3)
++#define STQ_DISPATCH packed2
++#define STQ_LAUNCH packed2_launch
++#include "stq_sm80_pair.cuh"
+diff --git a/src/kernels/cuda/stq_sm80_wide.cu b/src/kernels/cuda/stq_sm80_wide.cu
+new file mode 100644
+--- /dev/null
++++ b/src/kernels/cuda/stq_sm80_wide.cu
+@@ -0,0 +1,5 @@
++#define STQ_WIDE
++#define STQ_MIN_BLOCKS (NWARP == 4 ? 4 : 2)
++#define STQ_DISPATCH packed3
++#define STQ_LAUNCH packed3_launch
++#include "stq_sm80_pair.cuh"
+diff --git a/src/models/deepseek41/ops_kernels_routed.cpp b/src/models/deepseek41/ops_kernels_routed.cpp
+--- a/src/models/deepseek41/ops_kernels_routed.cpp
++++ b/src/models/deepseek41/ops_kernels_routed.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/kernels/stq_sm80.hpp"
+ // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
+ 
+@@ -204,6 +205,22 @@
+         std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
+         put_words(words, dev_plan_base, total_words, stream);
+         auto* dp = (uint32_t*) dev_plan_base;
++        // Different unrolling and occupancy for small batches and wide groups.
++        const int mode = (max_rows > 4 || ng <= 6) ? 3 : 2;
++        if(T>=2 && T<=8 && n==5120 && g_.n_ff_exp==2304 && max_rows>=1 && max_rows<=8 &&
++           ng>=2 && ng<=48 && ne>=ng && ne<=64){
++            bool pair=true;
++            for(int j=0;j<ng;j++)pair=pair && kernels::cpu::stq_pair_supported(gu_t_of[j]) &&
++                kernels::cpu::stq_pair_supported(d_t_of[j]) && gstart[j+1]>gstart[j];
++            if(pair){
++            kernels::stq_sm80_grouped(kernels::StqSm80Host{ptr,gstart,dn_off,gu_idx,d_idx},mode,n,g_.n_ff_exp,(const unsigned long long*) dp,
++                    (const int32_t*) (dp+off_start),(const int32_t*) (dp+off_ng),
++                    (const int32_t*) (dp+off_dst),(const int32_t*) (dp+off_tok),dp+off_vec,dp+off_dn,
++                    (const int32_t*) (dp+off_gui),gu_b,n_gu,(const int32_t*) (dp+off_di),d_b,n_d,ne,
++                    (const float*) act_buf,ex_scr_,ex_rows_,stream,g_.clamp_exp[(size_t)il],max_rows);
++            return true;
++            }
++        }
+         kernels::exl3_expert_grouped_v8(n, g_.n_ff_exp, (const unsigned long long*) dp,
+                                         (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                         (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+diff --git a/src/kernels/cuda/mx_mma.cuh b/src/kernels/cuda/mx_mma.cuh
+--- a/src/kernels/cuda/mx_mma.cuh
++++ b/src/kernels/cuda/mx_mma.cuh
+@@ -51,8 +51,21 @@
+ 
+ /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.
+ __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
++#if defined(BASALT_SM80_MMVQ) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
++    // Embed the two signed E4M3 values in FP16 with a -8 exponent bias.
++    // Explicit non-FTZ multiply also maps E4M3 subnormals and signed zero exactly.
++    const uint32_t v = __byte_perm(w, 0u, 0x1404u);
++    const uint32_t mag = v & 0x7f007f00u;
++    const uint32_t z = (v & 0x80008000u) | (mag >> 1);
++    uint32_t h;
++    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(z), "r"(0x5c005c00u));
++    // Only magnitude 0x7f carries into the sign bit. CUDA returns canonical NaN.
++    const uint32_t bad = (mag + 0x01000100u) & 0x80008000u;
++    return (h & ~bad) | (bad - (bad >> 15));
++#else
+     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+     return *reinterpret_cast<const uint32_t*>(&h);
++#endif
+ }
+ 
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+diff --git a/src/kernels/cuda/native_mmvq_mx.cu b/src/kernels/cuda/native_mmvq_mx.cu
+--- a/src/kernels/cuda/native_mmvq_mx.cu
++++ b/src/kernels/cuda/native_mmvq_mx.cu
+@@ -11,6 +11,7 @@
+ // widths, and column counts.
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/pdl.hpp"
++#define BASALT_SM80_MMVQ
+ #include "mx_mma.cuh"
+ 
+ #include <cuda_runtime.h>
+@@ -93,6 +94,29 @@
+     }
+ }
+ #endif
++
++
++template<int CT>
++__device__ __forceinline__ void unpack4_31(uint32_t w,uint32_t& lo,uint32_t& hi){
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
++ if constexpr (CT>1) { lo=mxmma::e4m3x2_half2(w);hi=mxmma::e4m3x2_half2(w>>16);return; }
++ // Carry to bit 7 marks each NaN. PTX PRMT sign-extends that byte to the corresponding lane.
++ const uint32_t bad=(w&0x7f7f7f7fu)+0x01010101u;
++ uint32_t lbad,hbad;
++ asm("prmt.b32 %0,%1,0,0x9988;":"=r"(lbad):"r"(bad));
++ asm("prmt.b32 %0,%1,0,0xbbaa;":"=r"(hbad):"r"(bad));
++ const uint32_t a=__byte_perm(w,0u,0x1404u),b=__byte_perm(w,0u,0x3424u);
++ const uint32_t x=a-((a>>1)&0x3f803f80u),y=b-((b>>1)&0x3f803f80u);
++ uint32_t hx,hy;
++ asm("mul.rn.f16x2 %0,%1,%2;":"=r"(hx):"r"(x),"r"(0x5c005c00u));
++ asm("mul.rn.f16x2 %0,%1,%2;":"=r"(hy):"r"(y),"r"(0x5c005c00u));
++ lo=(hx&~lbad)|(0x7fff7fffu&lbad);
++ hi=(hy&~hbad)|(0x7fff7fffu&hbad);
++#else
++ lo=mxmma::e4m3x2_half2(w);
++ hi=mxmma::e4m3x2_half2(w>>16);
++#endif
++}
+ 
+ /// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
+ /// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
+@@ -140,10 +164,8 @@
+             const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
+             const uint32_t wa0 = ld_mx_u32<WPB>(qa);
+             const uint32_t wa1 = ld_mx_u32<WPB>(qa + 16);
+-            a0[0] = mxmma::e4m3x2_half2(wa0);
+-            a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
+-            a1[0] = mxmma::e4m3x2_half2(wa1);
+-            a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
++            unpack4_31<CT>(wa0,a0[0],a0[2]);
++            unpack4_31<CT>(wa1,a1[0],a1[2]);
+             // Keep the 4-byte UE8M0 header on read-only L1 (__ldg): 4 warps share each superblock's header.
+             dwa = mxmma::ue8m0_f32(__ldg(ba + (u & 3)));
+             if constexpr (RPB == 16) {
+@@ -151,10 +173,8 @@
+                 const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
+                 const uint32_t wb0 = ld_mx_u32<WPB>(qb);
+                 const uint32_t wb1 = ld_mx_u32<WPB>(qb + 16);
+-                a0[1] = mxmma::e4m3x2_half2(wb0);
+-                a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
+-                a1[1] = mxmma::e4m3x2_half2(wb1);
+-                a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
++                unpack4_31<CT>(wb0,a0[1],a0[3]);
++                unpack4_31<CT>(wb1,a1[1],a1[3]);
+                 dwb = mxmma::ue8m0_f32(__ldg(bb + (u & 3)));
+             } else {
+                 a0[1] = 0u; a0[3] = 0u;
